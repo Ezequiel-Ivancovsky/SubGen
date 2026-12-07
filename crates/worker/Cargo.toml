@@ -1,0 +1,21 @@
+[package]
+name = "subsgen-worker"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+coreml = ["whisper-rs/coreml"]
+metal = ["whisper-rs/metal", "coreml"]
+cuda = ["whisper-rs/cuda", "translation"]
+vulkan = ["whisper-rs/vulkan"]
+translation = ["subsgen-translation/native"]
+
+[dependencies]
+subsgen-core = { path = "../core" }
+subsgen-translation = { path = "../translation" }
+anyhow.workspace = true
+serde_json.workspace = true
+whisper-rs = "0.16"
+hound = "3.5"
+cxx.workspace = true

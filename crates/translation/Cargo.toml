@@ -1,0 +1,16 @@
+[package]
+name = "subsgen-translation"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+native = []
+
+[dependencies]
+anyhow.workspace = true
+cxx.workspace = true
+
+[build-dependencies]
+cxx-build = "1"

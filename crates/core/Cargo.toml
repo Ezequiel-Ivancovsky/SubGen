@@ -1,0 +1,29 @@
+[package]
+name = "subsgen-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+directories = "6"
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+futures-util = "0.3"
+rayon = "1"
+hound = "3.5"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+url = "2"
+fs2 = "0.4"
+sysinfo = "0.33"
+
+[dev-dependencies]
+tempfile = "3"

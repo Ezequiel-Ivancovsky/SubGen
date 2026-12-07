@@ -1,0 +1,19 @@
+[package]
+name = "subsgen-desktop"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+subsgen-core = { path = "../core" }
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+cxx.workspace = true
+cxx-qt = "0.8"
+cxx-qt-lib = { version = "0.8", features = ["qt_gui", "qt_qml"] }
+url = "2"
+
+[build-dependencies]
+cxx-qt-build = "0.8"

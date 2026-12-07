@@ -1,0 +1,22 @@
+diff --git a/src/runtime/ggml/session.cpp b/src/runtime/ggml/session.cpp
+index 1a2d8df..21ff228 100644
+--- a/src/runtime/ggml/session.cpp
++++ b/src/runtime/ggml/session.cpp
+@@ -6,6 +6,7 @@
+ // Licensed under the MIT License. See THIRD_PARTY_NOTICES.md.
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <mutex>
+ #include <unordered_set>
+ 
+@@ -27,6 +28,9 @@ Session::Session(BackendManager& backend_manager, Module* module, GGUFLoader* gg
+ static bool
+ ggml_graph_compute_helper_async(
+     ggml_backend_sched_t sched, struct ggml_cgraph* graph, int n_threads) {
++    if (const char* value = std::getenv("SUBSGEN_CPU_THREADS")) {
++        n_threads = std::clamp(std::atoi(value), 1, 256);
++    }
+     for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+         ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+         ggml_backend_dev_t dev = ggml_backend_get_device(backend);

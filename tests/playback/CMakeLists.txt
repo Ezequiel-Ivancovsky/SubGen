@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.21)
+project(subsgen_playback_smoke LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(Qt6 REQUIRED COMPONENTS Gui Multimedia)
+add_executable(playback_smoke main.cpp)
+target_link_libraries(playback_smoke PRIVATE Qt6::Gui Qt6::Multimedia)

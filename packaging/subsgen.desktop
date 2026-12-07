@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SubsGen
+Comment=Local video transcription and subtitle translation
+Exec=subsgen-desktop
+Icon=subsgen
+Categories=AudioVideo;Video;
+Terminal=false

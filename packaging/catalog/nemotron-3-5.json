@@ -1,0 +1,46 @@
+{
+  "id": "nemotron-3-5",
+  "name": "Nemotron 3.5 ASR \u00b7 multilingual",
+  "family": "nemotron",
+  "revision": "ea30d66debe3740a08b573244286791d423d6b3e",
+  "license": "OpenMDW-1.1",
+  "languages": [
+    "en",
+    "es",
+    "fr",
+    "it",
+    "pt",
+    "nl",
+    "de",
+    "tr",
+    "ru",
+    "ar",
+    "hi",
+    "ja",
+    "ko",
+    "vi",
+    "uk",
+    "pl",
+    "sv",
+    "cs",
+    "nb",
+    "da",
+    "bg",
+    "fi",
+    "hr",
+    "sk",
+    "zh",
+    "hu",
+    "ro",
+    "et"
+  ],
+  "min_memory_bytes": 3000000000,
+  "files": [
+    {
+      "path": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "url": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/ea30d66debe3740a08b573244286791d423d6b3e/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "size_bytes": 742090464,
+      "sha256": "3fc991d3badad7277c11030a7519832cddaf2057aafed6d4b25147e953a070b1"
+    }
+  ]
+}

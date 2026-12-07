@@ -1,0 +1,19 @@
+{
+  "id": "parakeet-ctc-1-1b",
+  "name": "Parakeet CTC 1.1B · fastest English",
+  "family": "nemotron",
+  "revision": "20e63a0fed6aedba145b74b826dbd41df0941730",
+  "license": "CC-BY-4.0",
+  "languages": [
+    "en"
+  ],
+  "min_memory_bytes": 3000000000,
+  "files": [
+    {
+      "path": "parakeet-ctc-1.1b.q8_0.gguf",
+      "url": "https://huggingface.co/nvidia/parakeet-ctc-1.1b/resolve/20e63a0fed6aedba145b74b826dbd41df0941730/parakeet-ctc-1.1b.q8_0.gguf",
+      "size_bytes": 1178100960,
+      "sha256": "6584fc0fdacf1c220401ea4c3a1d5b44454b655c141cb8672178072c203d92b8"
+    }
+  ]
+}

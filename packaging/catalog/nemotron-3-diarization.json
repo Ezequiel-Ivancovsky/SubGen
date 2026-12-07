@@ -1,0 +1,17 @@
+{
+  "id": "nemotron-3-diarization",
+  "name": "Nemotron 3 Diarization \u00b7 8 speakers",
+  "family": "diarization",
+  "revision": "f667ed73aee57d40cc39428eb768b4fd87a0a29e",
+  "license": "OpenMDW-1.1",
+  "languages": [],
+  "min_memory_bytes": 1000000000,
+  "files": [
+    {
+      "path": "Nemotron-3-Diarization.q8_0.gguf",
+      "url": "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf",
+      "size_bytes": 107012128,
+      "sha256": "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+[package]
+name = "subsgen-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "subsgen"
+path = "src/main.rs"
+
+[dependencies]
+subsgen-core = { path = "../core" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
