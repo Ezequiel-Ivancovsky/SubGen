@@ -43,6 +43,7 @@ fn ffmpeg_plugin_root() -> Option<PathBuf> {
 }
 
 fn main() {
+    subsgen_core::process_guard::install_signal_handlers();
     // Prefer the full-format FFmpeg backend when available (needed for MKV on macOS),
     // falling back to the platform backend in dev builds that ship only libdarwinmediaplugin.
     if let Some(plugin_root) = ffmpeg_plugin_root() {
@@ -71,4 +72,8 @@ fn main() {
     if let Some(app) = app.as_mut() {
         app.exec();
     }
+    // Destroy QML engine & BackendRust and force-terminate any active model worker
+    // subprocesses so zero RAM/VRAM/ANE model memory remains allocated after exit.
+    drop(engine);
+    subsgen_core::terminate_all_children();
 }

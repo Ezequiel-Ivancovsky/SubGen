@@ -201,6 +201,7 @@ async fn attempt_batch(
         let mut child = command.spawn().context(
             "Cannot start NVIDIA runtime. Reinstall SubsGen with the bundled nemo-speech worker.",
         )?;
+        let _pid_guard = crate::ChildPidGuard::register(child.id());
         let started = std::time::Instant::now();
         let total = r.items.len();
         let status = loop {
@@ -288,6 +289,7 @@ async fn attempt(
     let mut child = command.spawn().context(
         "Cannot start NVIDIA runtime. Reinstall SubsGen with the bundled nemo-speech worker.",
     )?;
+    let _pid_guard = crate::ChildPidGuard::register(child.id());
     let started = std::time::Instant::now();
     let status = loop {
         tokio::select! {

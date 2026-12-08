@@ -514,6 +514,14 @@ pub async fn translation_manifest(preset: &str) -> Result<ModelDescriptor> {
             "06bd83294674f3737eb929e501aa5beafaa229d8",
             2_000_000_000,
         ),
+        "nllb" => (
+            "nllb-200-600m",
+            "NLLB-200 600M INT8",
+            "nllb",
+            "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+            "main",
+            2_500_000_000,
+        ),
         "madlad" => (
             "madlad-3b",
             "MADLAD-400 3B INT8",
@@ -543,6 +551,9 @@ pub async fn translation_manifest(preset: &str) -> Result<ModelDescriptor> {
         if !(name == "model.bin"
             || name == "config.json"
             || name.starts_with("shared_vocabulary.")
+            || name.starts_with("vocabulary.")
+            || name.starts_with("source_vocabulary.")
+            || name.starts_with("target_vocabulary.")
             || name == "sentencepiece.bpe.model"
             || name == "spiece.model")
         {
@@ -578,31 +589,80 @@ pub async fn translation_manifest(preset: &str) -> Result<ModelDescriptor> {
             sha256: checksum,
         });
     }
+    // Some NLLB-200 CT2 repos omit sentencepiece.bpe.model; pull it from Meta's
+    // official facebook/nllb-200-distilled-600M repo with verified SHA-256.
+    if family == "nllb" && !files.iter().any(|f| f.path == "sentencepiece.bpe.model") {
+        let sp_meta: serde_json::Value = client
+            .get("https://huggingface.co/api/models/facebook/nllb-200-distilled-600M?blobs=true")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let sp_rev = sp_meta["sha"]
+            .as_str()
+            .context("Missing NLLB tokenizer revision")?;
+        let sp_entry = sp_meta["siblings"]
+            .as_array()
+            .context("Missing NLLB tokenizer files")?
+            .iter()
+            .find(|f| f["rfilename"] == "sentencepiece.bpe.model")
+            .context("NLLB sentencepiece.bpe.model not found")?;
+        let sp_size = sp_entry
+            .pointer("/lfs/size")
+            .or_else(|| sp_entry.get("size"))
+            .and_then(|v| v.as_u64())
+            .context("Missing NLLB tokenizer size")?;
+        let sp_sha = sp_entry
+            .pointer("/lfs/sha256")
+            .and_then(|v| v.as_str())
+            .context("Missing NLLB tokenizer SHA-256")?;
+        files.push(ModelFile {
+            path: "sentencepiece.bpe.model".into(),
+            url: format!(
+                "https://huggingface.co/facebook/nllb-200-distilled-600M/resolve/{sp_rev}/sentencepiece.bpe.model"
+            ),
+            size_bytes: sp_size,
+            sha256: sp_sha.into(),
+        });
+    }
     ensure!(
         files.iter().any(|f| f.path == "model.bin")
             && files.iter().any(|f| f.path.ends_with(".model")),
         "Converted model lacks weights or tokenizer"
     );
-    let languages = meta
-        .pointer("/cardData/language")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .filter(|s| *s != "multilingual")
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let languages = if family == "nllb" {
+        [
+            "en", "es", "he", "fr", "de", "it", "pt", "ru", "zh", "ja", "ko", "ar", "hi", "nl",
+            "pl", "tr", "uk", "sv", "cs", "da", "fi", "el", "hu", "no", "nb", "ro", "bg", "hr",
+            "sk", "sl", "sr", "et", "lv", "lt", "vi", "id", "ms", "th", "fa", "ur", "bn", "ta",
+            "tl", "ca", "gl", "sw", "af", "is", "sq", "ka", "hy", "az", "kk", "uz", "mk", "be",
+            "cy", "ga", "mt", "eu", "yi",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    } else {
+        meta.pointer("/cardData/language")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| *s != "multilingual")
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     Ok(ModelDescriptor {
         id: id.into(),
         name: name.into(),
         family: family.into(),
         revision: revision.into(),
-        license: if family == "madlad" {
-            "Apache-2.0"
-        } else {
-            "MIT"
+        license: match family {
+            "madlad" => "Apache-2.0",
+            "nllb" => "CC-BY-NC-4.0",
+            _ => "MIT",
         }
         .into(),
         languages,

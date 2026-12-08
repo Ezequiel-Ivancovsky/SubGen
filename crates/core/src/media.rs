@@ -33,6 +33,7 @@ pub async fn checked_output(command: &mut Command, cancel: &CancellationToken) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child=command.spawn().context("Cannot start media tool; install the bundled FFmpeg tools or set SUBSGEN_FFMPEG/SUBSGEN_FFPROBE")?;
+    let _pid_guard = crate::ChildPidGuard::register(child.id());
     let result = tokio::select! {
         _=cancel.cancelled()=>anyhow::bail!("Cancelled"),
         output=child.wait_with_output()=>output?,
@@ -138,6 +139,160 @@ pub async fn extract_subtitle_track(
     .await?;
     let text = String::from_utf8(bytes).context("Extracted subtitle stream is not valid UTF-8")?;
     crate::subtitles::parse(&text, "srt")
+}
+
+fn iso2_to_iso3(code: &str) -> &str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" => "eng",
+        "es" => "spa",
+        "he" | "iw" => "heb",
+        "fr" => "fra",
+        "de" => "deu",
+        "it" => "ita",
+        "pt" => "por",
+        "ru" => "rus",
+        "zh" => "zho",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "ar" => "ara",
+        "hi" => "hin",
+        "nl" => "nld",
+        "pl" => "pol",
+        "tr" => "tur",
+        "uk" => "ukr",
+        "sv" => "swe",
+        "cs" => "ces",
+        "da" => "dan",
+        "fi" => "fin",
+        "el" => "ell",
+        "hu" => "hun",
+        "no" | "nb" => "nor",
+        "ro" => "ron",
+        "bg" => "bul",
+        "hr" => "hrv",
+        "sk" => "slk",
+        "sl" => "slv",
+        "sr" => "srp",
+        "et" => "est",
+        "lv" => "lav",
+        "lt" => "lit",
+        "vi" => "vie",
+        "id" => "ind",
+        "ms" => "msa",
+        "th" => "tha",
+        "fa" => "fas",
+        "ur" => "urd",
+        "bn" => "ben",
+        "ta" => "tam",
+        "tl" => "tgl",
+        "ca" => "cat",
+        "gl" => "glg",
+        "sw" => "swa",
+        "af" => "afr",
+        "is" => "isl",
+        "sq" => "sqi",
+        "ka" => "kat",
+        "hy" => "hye",
+        "az" => "aze",
+        "kk" => "kaz",
+        "uz" => "uzb",
+        "mk" => "mkd",
+        "be" => "bel",
+        "cy" => "cym",
+        "ga" => "gle",
+        _ => "und",
+    }
+}
+
+/// Losslessly mux a subtitle track into a new MKV or MP4 file without re-encoding
+/// video or audio (`-c copy`). Never overwrites an existing destination file.
+pub async fn mux_subtitles(
+    video_path: &Path,
+    subtitle_path: &Path,
+    output_path: &Path,
+    language: &str,
+    title: &str,
+    sub_format: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    ensure!(video_path.is_file(), "Source video file is missing");
+    ensure!(subtitle_path.is_file(), "Subtitle file is missing");
+    ensure!(
+        !output_path.exists(),
+        "Export destination already exists; choose a new filename"
+    );
+    let ext = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .context("Output video must end in .mkv or .mp4")?;
+    ensure!(
+        matches!(ext.as_str(), "mkv" | "mp4" | "mov"),
+        "Soft-subtitle muxing supports .mkv, .mp4, or .mov outputs"
+    );
+    let info = probe(video_path, cancel).await?;
+    let new_sub_idx = if ext == "mkv" {
+        info.subtitle_streams.len()
+    } else {
+        0
+    };
+    let sub_codec = if ext == "mkv" {
+        if sub_format == "ass" {
+            "ass"
+        } else {
+            "srt"
+        }
+    } else {
+        "mov_text"
+    };
+    let iso3 = iso2_to_iso3(language);
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".{}.partial.{ext}", new_id()));
+    let mut cmd = Command::new(executable("ffmpeg"));
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(video_path)
+        .arg("-i")
+        .arg(subtitle_path);
+    if ext == "mkv" {
+        cmd.args([
+            "-map",
+            "0",
+            "-map",
+            "1:0",
+            "-c",
+            "copy",
+            &format!("-c:s:{new_sub_idx}"),
+            sub_codec,
+        ]);
+    } else {
+        cmd.args([
+            "-map", "0:v", "-map", "0:a?", "-map", "1:0", "-c", "copy", "-c:s:0", sub_codec,
+        ]);
+    }
+    cmd.args([
+        &format!("-metadata:s:s:{new_sub_idx}"),
+        &format!("language={iso3}"),
+    ]);
+    if !title.trim().is_empty() {
+        cmd.args([
+            &format!("-metadata:s:s:{new_sub_idx}"),
+            &format!("title={}", title.trim()),
+        ]);
+    }
+    cmd.arg(&tmp);
+    let run_res = checked_output(&mut cmd, cancel).await;
+    if let Err(err) = run_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let publish = std::fs::hard_link(&tmp, output_path);
+    let _ = std::fs::remove_file(&tmp);
+    publish?;
+    Ok(())
 }
 
 pub async fn extract(

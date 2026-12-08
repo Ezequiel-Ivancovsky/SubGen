@@ -33,7 +33,18 @@ pub struct BackendRust {
     rx: Receiver<Value>,
     cancel: CancellationToken,
     busy: bool,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
     view: Value,
+}
+impl Drop for BackendRust {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        subsgen_core::terminate_all_children();
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
+        }
+        subsgen_core::terminate_all_children();
+    }
 }
 impl Default for BackendRust {
     fn default() -> Self {
@@ -47,6 +58,7 @@ impl Default for BackendRust {
             rx,
             cancel: CancellationToken::new(),
             busy: false,
+            worker_thread: None,
             view,
         };
         let settings = std::fs::read(result.root.join("settings.json"))
@@ -135,7 +147,7 @@ fn models_values(root: &std::path::Path) -> (Value, u64) {
     (json!(items), total_bytes)
 }
 async fn fetch_preset_manifest(preset: &str) -> anyhow::Result<models::ModelDescriptor> {
-    if preset == "m2m100" || preset == "madlad" {
+    if matches!(preset, "m2m100" | "nllb" | "madlad") {
         models::translation_manifest(preset).await
     } else if matches!(
         preset,
@@ -145,6 +157,37 @@ async fn fetch_preset_manifest(preset: &str) -> anyhow::Result<models::ModelDesc
     } else {
         models::whisper_manifest(preset).await
     }
+}
+fn unique_export_path(dir: &std::path::Path, title: &str, lang: &str, ext: &str) -> PathBuf {
+    let safe: String = title
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let stem = if safe.is_empty() { "subtitles" } else { &safe };
+    let lang_tag = if lang.is_empty() || lang == "auto" {
+        "source"
+    } else {
+        lang
+    };
+    let candidate = dir.join(format!("{stem}.{lang_tag}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..=999 {
+        let next = dir.join(format!("{stem}.{lang_tag}-{n}.{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}.{lang_tag}-{}.{ext}", new_id()))
 }
 fn path(v: &Value) -> anyhow::Result<PathBuf> {
     let s = v.as_str().unwrap_or("");
@@ -383,7 +426,10 @@ impl ffi::Backend {
         self.as_mut().rust_mut().view["error"] = json!("");
         let state = QString::from(self.rust().view.to_string());
         self.as_mut().set_state(state);
-        std::thread::spawn(move || {
+        if let Some(previous) = self.as_mut().rust_mut().worker_thread.take() {
+            let _ = previous.join();
+        }
+        let handle = std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -401,6 +447,7 @@ impl ffi::Backend {
             };
             let _ = tx.send(event);
         });
+        self.as_mut().rust_mut().worker_thread = Some(handle);
     }
 }
 async fn handle(
@@ -578,7 +625,7 @@ async fn handle(
             let format = output
                 .extension()
                 .and_then(|s| s.to_str())
-                .context("Use a .srt or .ass filename")?;
+                .context("Use a .srt, .vtt, or .ass filename")?;
             let cues = subtitles::track_subtitles(
                 &snapshot,
                 request["language"].as_str().unwrap_or("source"),
@@ -587,6 +634,206 @@ async fn handle(
             subtitles::export_verified(&output, &cues, format, &style)?;
             store.record_export(id, &output, &serde_json::to_string(&style)?)?;
             result["message"] = json!(format!("Exported and verified {}", output.display()));
+        }
+        "mux_video" => {
+            let snapshot = store.load(id)?;
+            let output = path(&request["path"])?;
+            let style: ExportStyle = serde_json::from_value(request["style"].clone())?;
+            let lang_req = request["language"].as_str().unwrap_or("source");
+            let cues = subtitles::track_subtitles(&snapshot, lang_req, style.bilingual)?;
+            let effective_lang = if lang_req == "source" {
+                snapshot.project.source_language.as_str()
+            } else {
+                lang_req
+            };
+            let out_ext = output
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let sub_fmt = if out_ext == "mkv"
+                && (style.bilingual
+                    || request["format"].as_str() == Some("ass")
+                    || cues.iter().any(|c| c.color.is_some()))
+            {
+                "ass"
+            } else {
+                "srt"
+            };
+            let tmp_sub = store.cache(id)?.join(format!("mux-{}.{sub_fmt}", new_id()));
+            std::fs::write(&tmp_sub, subtitles::serialize(&cues, sub_fmt, &style)?)?;
+            let _ = tx.try_send(json!({
+                "stage": "mux",
+                "progress": 0.4,
+                "message": format!(
+                    "Muxing soft-subtitle track into {}…",
+                    output.file_name().and_then(|n| n.to_str()).unwrap_or("video")
+                )
+            }));
+            let track_title = request["title"].as_str().unwrap_or(effective_lang);
+            let mux_res = media::mux_subtitles(
+                &snapshot.project.media_path,
+                &tmp_sub,
+                &output,
+                effective_lang,
+                track_title,
+                sub_fmt,
+                cancel,
+            )
+            .await;
+            let _ = std::fs::remove_file(&tmp_sub);
+            mux_res?;
+            store.record_export(id, &output, &serde_json::to_string(&style)?)?;
+            result["message"] = json!(format!(
+                "Muxed soft-subtitle track into {}",
+                output.display()
+            ));
+        }
+        "batch_import" => {
+            let paths: Vec<PathBuf> = request["paths"]
+                .as_array()
+                .context("Select one or more video files")?
+                .iter()
+                .map(path)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            anyhow::ensure!(!paths.is_empty(), "Select one or more video files");
+            let source = request["source"].as_str().unwrap_or("auto");
+            let targets: Vec<String> = request["targets"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let total = paths.len();
+            let mut imported_ids = Vec::with_capacity(total);
+            for (idx, p) in paths.iter().enumerate() {
+                anyhow::ensure!(!cancel.is_cancelled(), "Cancelled");
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("video");
+                let _ = tx.try_send(json!({
+                    "stage": "import",
+                    "progress": idx as f64 / total as f64,
+                    "message": format!("Importing {fname} ({}/{total})…", idx + 1)
+                }));
+                let snap =
+                    media::import(&mut store, p, source, targets.clone(), None, None, cancel)
+                        .await?;
+                imported_ids.push(snap.project.id);
+            }
+            result["imported_ids"] = json!(imported_ids);
+            result["message"] = json!(format!(
+                "Imported {} video(s) into library",
+                imported_ids.len()
+            ));
+        }
+        "batch_process" => {
+            let project_ids: Vec<String> = request["projects"]
+                .as_array()
+                .context("Select at least one project to process")?
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            anyhow::ensure!(
+                !project_ids.is_empty(),
+                "Select at least one project to process"
+            );
+            let options: ProcessingOptions = serde_json::from_value(request["options"].clone())?;
+            let auto_export = request["auto_export"].as_bool().unwrap_or(false);
+            let export_format = request["export_format"]
+                .as_str()
+                .unwrap_or("srt")
+                .to_ascii_lowercase();
+            anyhow::ensure!(
+                matches!(export_format.as_str(), "srt" | "vtt" | "ass"),
+                "Batch export format must be srt, vtt, or ass"
+            );
+            for pid in &project_ids {
+                let report = pipeline::preflight(root, &store.load(pid)?, &options);
+                if !report.ready() {
+                    return Ok(json!({
+                        "preflight": report,
+                        "preflight_id": new_id(),
+                        "message": "Batch processing has not started. Check the required models and languages."
+                    }));
+                }
+            }
+            let mut preferences = options.clone();
+            preferences.range = None;
+            models::write_json(&root.join("settings.json"), &preferences)?;
+            let total = project_ids.len();
+            let mut completed = 0usize;
+            let mut exported_files = 0usize;
+            let active_id = request["active_project"].as_str().unwrap_or("");
+            for (idx, pid) in project_ids.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let snap = store.load(pid)?;
+                let title = snap.project.title.clone();
+                let done = pipeline::process(
+                    root,
+                    pid,
+                    options.clone(),
+                    cancel.clone(),
+                    &|stage, fraction, msg| {
+                        let overall = (idx as f64 + fraction.clamp(0.0, 1.0)) / total as f64;
+                        let _ = tx.try_send(json!({
+                            "stage": stage,
+                            "progress": overall.clamp(0.0, 1.0),
+                            "message": format!("[{}/{}] {title} — {msg}", idx + 1, total)
+                        }));
+                    },
+                )
+                .await?;
+                if auto_export {
+                    let export_langs = if done.project.target_languages.is_empty() {
+                        vec!["source".to_string()]
+                    } else {
+                        done.project.target_languages.clone()
+                    };
+                    for lang_key in export_langs {
+                        let effective = if lang_key == "source" {
+                            done.project.source_language.as_str()
+                        } else {
+                            lang_key.as_str()
+                        };
+                        let style = ExportStyle {
+                            rtl_fix: subtitles::is_rtl_language(effective),
+                            ..Default::default()
+                        };
+                        let cues = subtitles::track_subtitles(&done, &lang_key, false)?;
+                        let out_path = unique_export_path(
+                            &done.project.output_folder,
+                            &done.project.title,
+                            effective,
+                            &export_format,
+                        );
+                        subtitles::export_verified(&out_path, &cues, &export_format, &style)?;
+                        store.record_export(pid, &out_path, &serde_json::to_string(&style)?)?;
+                        exported_files += 1;
+                    }
+                }
+                completed += 1;
+                if let Ok(history) = history_values(&store, "") {
+                    let _ = tx.try_send(json!({"history": history}));
+                }
+            }
+            if !active_id.is_empty() && project_ids.iter().any(|p| p == active_id) {
+                if let Ok(snap) = store.load(active_id) {
+                    result = snapshot_value(&store, snap);
+                }
+            }
+            result["settings"] = json!(preferences);
+            result["message"] = if auto_export {
+                json!(format!(
+                    "Batch complete: processed {completed}/{total} video(s), exported {exported_files} subtitle file(s)"
+                ))
+            } else {
+                json!(format!(
+                    "Batch complete: processed {completed}/{total} video(s)"
+                ))
+            };
         }
         "relink" => {
             let p = path(&request["path"])?;
@@ -677,12 +924,19 @@ async fn handle(
                 })
                 .await?;
             }
-            if let Some(default_asr) = request["default_asr"].as_str() {
+            let default_asr = request["default_asr"].as_str();
+            let default_translation = request["default_translation"].as_str();
+            if default_asr.is_some() || default_translation.is_some() {
                 let mut prefs = std::fs::read(root.join("settings.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<ProcessingOptions>(&b).ok())
                     .unwrap_or_default();
-                prefs.asr_model = default_asr.to_string();
+                if let Some(asr) = default_asr {
+                    prefs.asr_model = asr.to_string();
+                }
+                if let Some(tr) = default_translation {
+                    prefs.translation_model = tr.to_string();
+                }
                 models::write_json(&root.join("settings.json"), &prefs)?;
                 result["settings"] = json!(prefs);
             }
@@ -708,10 +962,10 @@ async fn handle(
                 .extension()
                 .and_then(|s| s.to_str())
                 .map(str::to_ascii_lowercase)
-                .context("Select a .srt or .ass subtitle file")?;
+                .context("Select a .srt, .vtt, or .ass subtitle file")?;
             anyhow::ensure!(
-                ext == "srt" || ext == "ass",
-                "Only .srt and .ass files are supported"
+                matches!(ext.as_str(), "srt" | "vtt" | "ass"),
+                "Only .srt, .vtt, and .ass files are supported"
             );
             let text = std::fs::read_to_string(&p)
                 .with_context(|| format!("Cannot read {}", p.display()))?;

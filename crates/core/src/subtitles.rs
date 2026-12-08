@@ -626,14 +626,32 @@ fn timestamp(ms: i64, ass: bool) -> String {
         format!("{h:02}:{m:02}:{s:02},{:03}", ms % 1000)
     }
 }
+fn timestamp_vtt(ms: i64) -> String {
+    let h = ms / 3_600_000;
+    let m = ms / 60_000 % 60;
+    let s = ms / 1000 % 60;
+    format!("{h:02}:{m:02}:{s:02}.{:03}", ms % 1000)
+}
 fn parse_time(s: &str, ass: bool) -> Result<i64> {
     let parts: Vec<&str> = s.trim().split([':', ',', '.']).collect();
-    ensure!(parts.len() == 4, "Invalid subtitle timestamp");
-    let h = parts[0].parse::<i64>()?;
+    let (h, m, sec, f) = if parts.len() == 3 && !ass {
+        // WebVTT short form: MM:SS.mmm
+        (
+            0i64,
+            parts[0].parse::<i64>()?,
+            parts[1].parse::<i64>()?,
+            parts[2].parse::<i64>()?,
+        )
+    } else {
+        ensure!(parts.len() == 4, "Invalid subtitle timestamp");
+        (
+            parts[0].parse::<i64>()?,
+            parts[1].parse::<i64>()?,
+            parts[2].parse::<i64>()?,
+            parts[3].parse::<i64>()?,
+        )
+    };
     ensure!(h < i64::MAX / 3_600_000, "Timestamp is too large");
-    let m = parts[1].parse::<i64>()?;
-    let sec = parts[2].parse::<i64>()?;
-    let f = parts[3].parse::<i64>()?;
     ensure!(
         h >= 0
             && (0..60).contains(&m)
@@ -736,6 +754,19 @@ pub fn serialize(cues: &[Subtitle], format: &str, style: &ExportStyle) -> Result
                     i + 1,
                     timestamp(c.start_ms, false),
                     timestamp(c.end_ms, false),
+                    formatted_export_text(&c.text, style)
+                ));
+            }
+            Ok(out)
+        }
+        "vtt" => {
+            let mut out = String::from("WEBVTT\n\n");
+            for c in cues {
+                ensure!(!c.text.contains("\n\n"), "WebVTT cannot preserve blank lines inside a cue; remove the blank line or use ASS");
+                out.push_str(&format!(
+                    "{} --> {}\n{}\n\n",
+                    timestamp_vtt(c.start_ms),
+                    timestamp_vtt(c.end_ms),
                     formatted_export_text(&c.text, style)
                 ));
             }
@@ -853,6 +884,37 @@ pub fn parse(text: &str, format: &str) -> Result<Vec<Subtitle>> {
                     lines.next().context("Missing timing")?
                 };
                 let (start, end_raw) = timing.split_once(" --> ").context("Invalid SRT timing")?;
+                let end = end_raw.split_whitespace().next().unwrap_or(end_raw);
+                result.push(Subtitle {
+                    start_ms: parse_time(start, false)?,
+                    end_ms: parse_time(end, false)?,
+                    text: lines.collect::<Vec<_>>().join("\n"),
+                    speaker: None,
+                    color: None,
+                });
+            }
+        }
+        "vtt" => {
+            for block in text.trim().split("\n\n") {
+                let trimmed = block.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with("WEBVTT")
+                    || trimmed.starts_with("NOTE")
+                    || trimmed.starts_with("STYLE")
+                    || trimmed.starts_with("REGION")
+                {
+                    continue;
+                }
+                let mut lines = trimmed.lines();
+                let first = lines.next().context("Missing WebVTT timing")?;
+                let timing = if first.contains(" --> ") {
+                    first
+                } else {
+                    lines.next().context("Missing WebVTT timing")?
+                };
+                let (start, end_raw) = timing
+                    .split_once(" --> ")
+                    .context("Invalid WebVTT timing")?;
                 let end = end_raw.split_whitespace().next().unwrap_or(end_raw);
                 result.push(Subtitle {
                     start_ms: parse_time(start, false)?,
@@ -1245,5 +1307,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         export_verified(&dir.path().join("rtl.srt"), &cues, "srt", &style).unwrap();
         export_verified(&dir.path().join("rtl.ass"), &cues, "ass", &style).unwrap();
+        export_verified(&dir.path().join("rtl.vtt"), &cues, "vtt", &style).unwrap();
+    }
+    #[test]
+    fn vtt_export_and_short_timestamp_import_round_trip() {
+        let cues = vec![
+            Subtitle {
+                start_ms: 1250,
+                end_ms: 4500,
+                text: "Hello WebVTT!".into(),
+                speaker: None,
+                color: None,
+            },
+            Subtitle {
+                start_ms: 61_000,
+                end_ms: 65_250,
+                text: "Line one\nLine two".into(),
+                speaker: None,
+                color: None,
+            },
+        ];
+        let vtt = serialize(&cues, "vtt", &ExportStyle::default()).unwrap();
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.250 --> 00:00:04.500"));
+        let parsed = parse(&vtt, "vtt").unwrap();
+        assert_eq!(parsed, cues);
+        // Short MM:SS.mmm WebVTT with NOTE block & cue settings also parses cleanly.
+        let external =
+            "WEBVTT\n\nNOTE comment\n\n01:02.500 --> 01:05.000 align:start\nShort form\n";
+        let ext = parse(external, "vtt").unwrap();
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext[0].start_ms, 62_500);
+        assert_eq!(ext[0].end_ms, 65_000);
+        assert_eq!(ext[0].text, "Short form");
     }
 }

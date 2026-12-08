@@ -390,6 +390,7 @@ fn main() -> Result<()> {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let mut active_job = String::new();
+        let mut parent_eof = false;
         loop {
             let mut line = String::new();
             match (&mut stdin)
@@ -397,7 +398,10 @@ fn main() -> Result<()> {
                 .read_line(&mut line)
             {
                 Ok(n) if n > 0 && n <= MAX_MESSAGE_BYTES => {}
-                _ => break,
+                _ => {
+                    parent_eof = true;
+                    break;
+                }
             }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                 if v["cancel"] == true && v["job_id"] == active_job {
@@ -414,9 +418,17 @@ fn main() -> Result<()> {
                 }
             }
         }
+        drop(tx);
         CANCELLED.store(true, Ordering::Relaxed);
         #[cfg(feature = "translation")]
         subsgen_translation::ffi::cancel_translation();
+        if parent_eof {
+            // If the parent app died (even via Force Quit / SIGKILL), give native
+            // inference a brief window to unwind, then exit so the OS reclaims all
+            // loaded model memory (RAM, Metal VRAM, CoreML ANE) immediately.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            std::process::exit(0);
+        }
     });
     let mut engines = Engines::default();
     for request in rx {

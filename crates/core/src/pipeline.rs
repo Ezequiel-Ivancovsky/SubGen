@@ -35,6 +35,7 @@ pub fn worker_path(device: &Device) -> PathBuf {
 
 struct WorkerSession {
     child: tokio::process::Child,
+    _pid_guard: crate::ChildPidGuard,
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
     drain: tokio::task::JoinHandle<()>,
@@ -50,6 +51,7 @@ impl WorkerSession {
             .context(
                 "Cannot start inference worker; place subsgen-worker beside the application",
             )?;
+        let pid_guard = crate::ChildPidGuard::register(child.id());
         let stdin = child.stdin.take().context("Worker stdin unavailable")?;
         let stdout = child.stdout.take().context("Worker stdout unavailable")?;
         let stderr = child.stderr.take().context("Worker stderr unavailable")?;
@@ -62,6 +64,7 @@ impl WorkerSession {
         });
         Ok(Self {
             child,
+            _pid_guard: pid_guard,
             stdin,
             reader: BufReader::new(stdout),
             drain,
@@ -136,6 +139,7 @@ impl WorkerSession {
 }
 impl Drop for WorkerSession {
     fn drop(&mut self) {
+        let _ = self.child.start_kill();
         self.drain.abort();
     }
 }
@@ -359,7 +363,7 @@ impl ConcurrentTranslator {
         }
         let (trans_model, trans_path) =
             models::resolve(&root.join("models"), &options.translation_model).ok()?;
-        if trans_model.family != "m2m100" && trans_model.family != "madlad" {
+        if !matches!(trans_model.family.as_str(), "m2m100" | "nllb" | "madlad") {
             return None;
         }
         let available = available_memory_bytes();
@@ -556,10 +560,16 @@ impl ConcurrentTranslator {
 
     async fn finish(mut self) -> (Vec<(String, PathBuf)>, Option<Inference>) {
         self.tx = None;
-        match self.handle.await {
+        match (&mut self.handle).await {
             Ok(Ok((completed, client))) => (completed, Some(client)),
             _ => (Vec::new(), None),
         }
+    }
+}
+impl Drop for ConcurrentTranslator {
+    fn drop(&mut self) {
+        self.tx = None;
+        self.handle.abort();
     }
 }
 
@@ -617,7 +627,8 @@ pub fn preflight(
         match models::resolve(&root.join("models"), id) {
             Err(_) => report.missing_models.push(id.to_owned()),
             Ok((model, _)) => {
-                if (family == "translation" && model.family != "m2m100" && model.family != "madlad")
+                if (family == "translation"
+                    && !matches!(model.family.as_str(), "m2m100" | "madlad" | "nllb"))
                     || (family == "asr" && !matches!(model.family.as_str(), "whisper" | "nemotron"))
                     || (!matches!(family, "translation" | "asr") && model.family != family)
                 {
@@ -1319,7 +1330,7 @@ async fn process_inner(
             models::resolve(&store.root.join("models"), &options.translation_model)?;
         check_memory(&model)?;
         ensure!(
-            model.family == "m2m100" || model.family == "madlad",
+            matches!(model.family.as_str(), "m2m100" | "nllb" | "madlad"),
             "Select a translation model"
         );
         let groups = subtitles::translation_groups(&snapshot.cues);

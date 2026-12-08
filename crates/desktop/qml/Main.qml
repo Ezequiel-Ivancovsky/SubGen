@@ -635,7 +635,13 @@ ApplicationWindow {
                 onTriggered: videoDialog.open()
             }
             Action {
-                text: "Import Subtitles (.srt / .ass / MKV)…"
+                text: "Batch Queue…"
+                shortcut: "Ctrl+Shift+B"
+                enabled: !appState.busy
+                onTriggered: openBatchQueueDialog()
+            }
+            Action {
+                text: "Import Subtitles (.srt / .vtt / .ass / MKV)…"
                 shortcut: "Ctrl+I"
                 enabled: !!snapshot && !appState.busy
                 onTriggered: openImportSubtitlesDialog()
@@ -815,6 +821,9 @@ ApplicationWindow {
     property string importSubLang: "es"
     property bool waveZoomed: true
     property string lastHandledSelectCueId: ""
+    property var selectedBatchIds: []
+    property var pendingBatchImportUrls: []
+    property string lastHandledImportedIds: ""
     readonly property var speakerPalette: [
         "#FFE066", "#74C0FC", "#8CE99A", "#FFA94D",
         "#F783AC", "#B197FC", "#66D9E8", "#FF8787"
@@ -1008,7 +1017,7 @@ ApplicationWindow {
     function availableTranslationLanguages() {
         var models = appState.models || []
         var tm = models.find(function(m) { return m.id === selectedTranslationId })
-            || models.find(function(m) { return m.family === "m2m100" || m.family === "madlad" })
+            || models.find(function(m) { return m.family === "nllb" || m.family === "m2m100" || m.family === "madlad" })
         var supported = tm && tm.languages && tm.languages.length > 0 ? tm.languages : null
         var seen = {}
         var out = []
@@ -1039,7 +1048,7 @@ ApplicationWindow {
         if (!safeTitle) safeTitle = "subtitles"
         var src = (snapshot.project.source_language || "").trim().toLowerCase()
         var isBilingual = bilingual.checked && exportLanguage !== "source"
-        var ext = isBilingual ? "ass" : (exportFormat === "ass" ? "ass" : "srt")
+        var ext = isBilingual ? "ass" : (exportFormat === "ass" ? "ass" : (exportFormat === "vtt" ? "vtt" : "srt"))
         var langTag = ""
         if (exportLanguage === "source") {
             langTag = (src && src !== "auto") ? src : "original"
@@ -1057,6 +1066,42 @@ ApplicationWindow {
         if (!folder) return ""
         if (!folder.endsWith("/")) folder += "/"
         return folder + encodeURIComponent(suggestedExportFilename())
+    }
+    function suggestedMuxFilename() {
+        if (!snapshot || !snapshot.project) return "video.subbed.mkv"
+        var rawTitle = (snapshot.project.title || "video").trim()
+        var safeTitle = rawTitle.replace(/[\/\\:*?"<>|]/g, " ").replace(/\s+/g, " ").trim()
+        if (!safeTitle) safeTitle = "video"
+        var src = (snapshot.project.source_language || "").trim().toLowerCase()
+        var isBilingual = bilingual.checked && exportLanguage !== "source"
+        var langTag = exportLanguage === "source"
+            ? ((src && src !== "auto") ? src : "original")
+            : (isBilingual ? ("bilingual-" + exportLanguage) : exportLanguage)
+        return safeTitle + ".subbed." + langTag + ".mkv"
+    }
+    function suggestedMuxUrl() {
+        var folder = appState.output_folder_url || ""
+        if (!folder) return ""
+        if (!folder.endsWith("/")) folder += "/"
+        return folder + encodeURIComponent(suggestedMuxFilename())
+    }
+    function openBatchQueueDialog() {
+        var list = appState.history || []
+        var existing = {}
+        for (var i = 0; i < list.length; i++) existing[list[i].id] = true
+        var kept = selectedBatchIds.filter(function(id) { return !!existing[id] })
+        if (kept.length === 0) {
+            kept = list.filter(function(p) { return p.status !== "ready" }).map(function(p) { return p.id })
+        }
+        selectedBatchIds = kept
+        batchQueueDialog.open()
+    }
+    function toggleBatchId(pid) {
+        var idx = selectedBatchIds.indexOf(pid)
+        var next = selectedBatchIds.slice()
+        if (idx >= 0) next.splice(idx, 1)
+        else next.push(pid)
+        selectedBatchIds = next
     }
     function exportProblem() {
         if (exportLanguage === "source") return ""
@@ -1367,6 +1412,8 @@ ApplicationWindow {
         onActivated: selectStepCue(1)
     }
     onClosing: function(close) {
+        player.stop()
+        player.source = ""
         if (dirty || appState.busy) {
             close.accepted = false
             closeAfterSave = true
@@ -1385,7 +1432,11 @@ ApplicationWindow {
             if (wave.visible) wave.requestPaint()
             if (closeAfterSave && !appState.busy) {
                 if (appState.error !== "") closeAfterSave = false
-                else if (!dirty) Qt.quit()
+                else if (!dirty) {
+                    player.stop()
+                    player.source = ""
+                    Qt.quit()
+                }
             }
         }
     }
@@ -1422,8 +1473,10 @@ ApplicationWindow {
         nameFilters: bilingual.checked && exportLanguage !== "source"
             ? ["Advanced SubStation Alpha (*.ass)"]
             : (exportFormat === "ass"
-                ? ["Advanced SubStation Alpha (*.ass)", "SubRip (*.srt)"]
-                : ["SubRip (*.srt)", "Advanced SubStation Alpha (*.ass)"])
+                ? ["Advanced SubStation Alpha (*.ass)", "SubRip (*.srt)", "WebVTT (*.vtt)"]
+                : (exportFormat === "vtt"
+                    ? ["WebVTT (*.vtt)", "SubRip (*.srt)", "Advanced SubStation Alpha (*.ass)"]
+                    : ["SubRip (*.srt)", "WebVTT (*.vtt)", "Advanced SubStation Alpha (*.ass)"]))
         onAccepted: send({
             action: "export",
             project: snapshot.project.id,
@@ -1439,9 +1492,52 @@ ApplicationWindow {
         })
     }
     FileDialog {
+        id: muxDialog
+        title: "Mux soft subtitles into video"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["Matroska Video (*.mkv)", "MP4 Video (*.mp4)"]
+        onAccepted: {
+            if (!snapshot) return
+            var effLang = exportLanguage === "source" ? snapshot.project.source_language : exportLanguage
+            send({
+                action: "mux_video",
+                project: snapshot.project.id,
+                path: selectedFile.toString(),
+                language: exportLanguage,
+                format: exportFormat,
+                title: languageName(effLang),
+                style: {
+                    font: fontEdit.text,
+                    font_size: fontSize.value,
+                    alignment: placement.currentIndex === 0 ? 2 : 8,
+                    bilingual: bilingual.checked && exportLanguage !== "source",
+                    rtl_fix: rtlFixCheck.checked
+                }
+            })
+        }
+    }
+    FileDialog {
+        id: batchVideoDialog
+        title: "Add videos to library"
+        fileMode: FileDialog.OpenFiles
+        nameFilters: ["Video files (*.mp4 *.mov *.mkv *.webm *.avi)", "All files (*)"]
+        onAccepted: {
+            var urls = []
+            for (var i = 0; i < selectedFiles.length; i++) {
+                urls.push(selectedFiles[i].toString())
+            }
+            if (urls.length === 1) {
+                send({action: "probe", path: urls[0]})
+            } else if (urls.length > 1) {
+                pendingBatchImportUrls = urls
+                batchImportDialog.open()
+            }
+        }
+    }
+    FileDialog {
         id: subtitlesFileDialog
-        title: "Import subtitle file (.srt or .ass)"
-        nameFilters: ["Subtitle files (*.srt *.ass)", "All files (*)"]
+        title: "Import subtitle file (.srt, .vtt, or .ass)"
+        nameFilters: ["Subtitle files (*.srt *.vtt *.ass)", "All files (*)"]
         onAccepted: {
             if (!snapshot) return
             send({
@@ -1733,9 +1829,15 @@ ApplicationWindow {
                             }
                         }
 
+                        SecondaryButton {
+                            text: "Batch Queue…"
+                            enabled: !appState.busy
+                            onClicked: openBatchQueueDialog()
+                        }
+
                         StyledField {
                             id: librarySearch
-                            Layout.preferredWidth: 260
+                            Layout.preferredWidth: 240
                             placeholderText: "Search library…"
                             onTextEdited: searchDelay.restart()
                             Timer {
@@ -3491,7 +3593,16 @@ ApplicationWindow {
             anchors.fill: parent
             onDropped: function(drop) {
                 if (drop.hasUrls && !appState.busy) {
-                    send({action: "probe", path: drop.urls[0].toString()})
+                    if (drop.urls.length > 1) {
+                        var urls = []
+                        for (var i = 0; i < drop.urls.length; i++) {
+                            urls.push(drop.urls[i].toString())
+                        }
+                        pendingBatchImportUrls = urls
+                        batchImportDialog.open()
+                    } else if (drop.urls.length === 1) {
+                        send({action: "probe", path: drop.urls[0].toString()})
+                    }
                 }
             }
         }
@@ -3506,8 +3617,8 @@ ApplicationWindow {
             Column {
                 anchors.centerIn: parent
                 spacing: 8
-                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Drop video to import"; font.pixelSize: 22; font.weight: Font.Bold; color: window.accentInk }
-                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "MP4 · MOV · MKV"; font.pixelSize: 13; color: window.inkSecondary }
+                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Drop video(s) to import"; font.pixelSize: 22; font.weight: Font.Bold; color: window.accentInk }
+                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "MP4 · MOV · MKV · Drop multiple files for Batch Queue"; font.pixelSize: 13; color: window.inkSecondary }
             }
         }
     }
@@ -3520,6 +3631,20 @@ ApplicationWindow {
             if (appState.preflight_id && appState.preflight_id !== seenPreflight) {
                 seenPreflight = appState.preflight_id
                 preflightDialog.open()
+            }
+            if (appState.imported_ids && appState.imported_ids.length > 0) {
+                var sig = appState.imported_ids.join(",")
+                if (sig !== lastHandledImportedIds) {
+                    lastHandledImportedIds = sig
+                    var merged = selectedBatchIds.slice()
+                    for (var i = 0; i < appState.imported_ids.length; i++) {
+                        if (merged.indexOf(appState.imported_ids[i]) < 0) {
+                            merged.push(appState.imported_ids[i])
+                        }
+                    }
+                    selectedBatchIds = merged
+                    if (!batchQueueDialog.opened) batchQueueDialog.open()
+                }
             }
         }
     }
@@ -3702,9 +3827,9 @@ ApplicationWindow {
     ModalDialog {
         id: modelsDialog
         title: "Local Models"
-        width: 680
+        width: 720
         ColumnLayout {
-            width: parent.width
+            width: modelsDialog.availableWidth
             spacing: 12
 
             // Installed Models Summary with Disk Usage & Uninstall
@@ -3745,76 +3870,87 @@ ApplicationWindow {
                 }
             }
 
-            ColumnLayout {
+            ScrollView {
+                id: installedModelsScroll
                 Layout.fillWidth: true
-                spacing: 6
-                Repeater {
-                    model: appState.models
-                    Rectangle {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        implicitHeight: 38
-                        radius: 9
-                        color: window.bgCanvas
-                        border.color: window.borderSubtle
-                        border.width: 1
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 12
-                            anchors.rightMargin: 8
-                            spacing: 8
-                            Text {
-                                text: "✓"
-                                color: window.accent
-                                font.bold: true
-                            }
-                            Text {
-                                text: modelData.name
-                                font.weight: Font.Medium
-                                color: window.inkPrimary
-                                Layout.fillWidth: true
-                                elide: Text.ElideRight
-                            }
-                            Rectangle {
-                                implicitHeight: 20
-                                implicitWidth: famLbl.implicitWidth + 12
-                                radius: 10
-                                color: window.accentSoft
+                Layout.preferredHeight: Math.min(230, Math.max(42, installedModelsCol.implicitHeight + 2))
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                ColumnLayout {
+                    id: installedModelsCol
+                    width: installedModelsScroll.availableWidth
+                    spacing: 6
+                    Repeater {
+                        model: appState.models
+                        Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            implicitHeight: 38
+                            radius: 9
+                            color: window.bgCanvas
+                            border.color: window.borderSubtle
+                            border.width: 1
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 8
+                                spacing: 8
                                 Text {
-                                    id: famLbl
-                                    anchors.centerIn: parent
-                                    text: modelData.family
-                                    font.pixelSize: 10
-                                    font.weight: Font.DemiBold
-                                    color: window.accentInk
+                                    text: "✓"
+                                    color: window.accent
+                                    font.bold: true
                                 }
-                            }
-                            Text {
-                                text: formatBytes(modelData.disk_bytes || 0)
-                                font.family: "Menlo"
-                                font.pixelSize: 11
-                                color: window.inkSecondary
-                            }
-                            GhostButton {
-                                text: "Uninstall"
-                                implicitHeight: 26
-                                leftPadding: 8
-                                rightPadding: 8
-                                enabled: !appState.busy
-                                onClicked: {
-                                    pendingRemoveModelId = modelData.id
-                                    pendingRemoveModelName = modelData.name
-                                    removeModelDialog.open()
+                                Text {
+                                    text: modelData.name
+                                    font.weight: Font.Medium
+                                    color: window.inkPrimary
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                }
+                                Rectangle {
+                                    implicitHeight: 20
+                                    implicitWidth: famLbl.implicitWidth + 12
+                                    radius: 10
+                                    color: window.accentSoft
+                                    Text {
+                                        id: famLbl
+                                        anchors.centerIn: parent
+                                        text: modelData.family
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                        color: window.accentInk
+                                    }
+                                }
+                                Text {
+                                    text: formatBytes(modelData.disk_bytes || 0)
+                                    font.family: "Menlo"
+                                    font.pixelSize: 11
+                                    color: window.inkSecondary
+                                }
+                                GhostButton {
+                                    text: "Uninstall"
+                                    implicitHeight: 26
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    enabled: !appState.busy
+                                    onClicked: {
+                                        pendingRemoveModelId = modelData.id
+                                        pendingRemoveModelName = modelData.name
+                                        removeModelDialog.open()
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Text {
-                    visible: !appState.models || appState.models.length === 0
-                    text: "No models installed yet. Use Quick Setup Wizard or choose a model below to download."
-                    color: window.inkMuted
-                    font.pixelSize: 12
+                    Text {
+                        visible: !appState.models || appState.models.length === 0
+                        text: "No models installed yet. Use Quick Setup Wizard or choose a model below to download."
+                        color: window.inkMuted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
                 }
             }
 
@@ -3822,7 +3958,7 @@ ApplicationWindow {
 
             // NVIDIA Parakeet / Nemotron Section
             Text { text: "Fastest Speech Recognition (NVIDIA Metal GPU)"; font.weight: Font.DemiBold; color: window.inkSecondary; font.pixelSize: 12 }
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
                 spacing: 8
                 SecondaryButton { text: "Parakeet TDT v3 (25 EU)"; enabled: !appState.busy; onClicked: send({action: "model_info", preset: "parakeet-tdt"}) }
@@ -3833,7 +3969,7 @@ ApplicationWindow {
 
             // Whisper Section
             Text { text: "All 99 Languages — Whisper (CoreML NPU + Metal GPU)"; font.weight: Font.DemiBold; color: window.inkSecondary; font.pixelSize: 12 }
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
                 spacing: 8
                 SecondaryButton { text: "Turbo Q5 (Recommended)"; enabled: !appState.busy; onClicked: send({action: "model_info", preset: "turbo-q5"}) }
@@ -3844,14 +3980,17 @@ ApplicationWindow {
             }
 
             // Translation Section
-            Text { text: "Offline Translation"; font.weight: Font.DemiBold; color: window.inkSecondary; font.pixelSize: 12 }
             RowLayout {
                 Layout.fillWidth: true
+                Text { text: "Offline Translation (CTranslate2 INT8)"; font.weight: Font.DemiBold; color: window.inkSecondary; font.pixelSize: 12; Layout.fillWidth: true }
+                GhostButton { text: "Load manifest…"; implicitHeight: 26; enabled: !appState.busy; onClicked: manifestDialog.open() }
+            }
+            Flow {
+                Layout.fillWidth: true
                 spacing: 8
+                SecondaryButton { text: "NLLB-200 600M (Best HE/EU)"; enabled: !appState.busy; onClicked: send({action: "model_info", preset: "nllb"}) }
                 SecondaryButton { text: "M2M100 418M (Fast)"; enabled: !appState.busy; onClicked: send({action: "model_info", preset: "m2m100"}) }
-                SecondaryButton { text: "MADLAD 3B (Higher Quality)"; enabled: !appState.busy; onClicked: send({action: "model_info", preset: "madlad"}) }
-                Item { Layout.fillWidth: true }
-                GhostButton { text: "Load manifest…"; enabled: !appState.busy; onClicked: manifestDialog.open() }
+                SecondaryButton { text: "MADLAD 3B (Large)"; enabled: !appState.busy; onClicked: send({action: "model_info", preset: "madlad"}) }
             }
 
             // Selected Manifest Inspection Card
@@ -3953,7 +4092,7 @@ ApplicationWindow {
             Dropdown {
                 id: translationModel
                 Layout.fillWidth: true
-                model: appState.models.filter(function(m) { return m.family === "m2m100" || m.family === "madlad" })
+                model: appState.models.filter(function(m) { return m.family === "nllb" || m.family === "m2m100" || m.family === "madlad" })
                 textRole: "name"
                 valueRole: "id"
                 currentIndex: model.findIndex(function(m) { return m.id === selectedTranslationId })
@@ -4373,11 +4512,12 @@ ApplicationWindow {
                         enabled: !(bilingual.checked && exportLanguage !== "source")
                         model: [
                             {code: "srt", label: "SubRip (.srt)"},
+                            {code: "vtt", label: "WebVTT (.vtt)"},
                             {code: "ass", label: "Styled ASS (.ass)"}
                         ]
                         textRole: "label"
                         valueRole: "code"
-                        currentIndex: (bilingual.checked && exportLanguage !== "source") || exportFormat === "ass" ? 1 : 0
+                        currentIndex: (bilingual.checked && exportLanguage !== "source") || exportFormat === "ass" ? 2 : (exportFormat === "vtt" ? 1 : 0)
                         onActivated: exportFormat = currentValue
                     }
                 }
@@ -4462,7 +4602,7 @@ ApplicationWindow {
                 }
             }
             Text {
-                text: "SRT stores clean text and timing; ASS preserves styling and per-speaker colors. Existing files are never overwritten."
+                text: "SRT & VTT store clean text and timing (VTT works natively in browsers); ASS preserves styling & speaker colors. Mux creates a new lossless MKV/MP4 with a toggleable subtitle track."
                 color: window.inkMuted
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -4470,10 +4610,26 @@ ApplicationWindow {
             }
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
+                SecondaryButton {
+                    text: "Mux into Video…"
+                    enabled: !appState.busy && appState.media_state === "available" && exportProblem() === ""
+                    onClicked: {
+                        exportSettings.close()
+                        if (appState.output_folder_url) {
+                            muxDialog.currentFolder = appState.output_folder_url
+                        }
+                        var suggested = suggestedMuxUrl()
+                        if (suggested) {
+                            muxDialog.selectedFile = suggested
+                        }
+                        muxDialog.open()
+                    }
+                }
                 Item { Layout.fillWidth: true }
                 SecondaryButton { text: "Cancel"; onClicked: exportSettings.close() }
                 PrimaryButton {
-                    text: "Choose Destination…"
+                    text: "Export Subtitle…"
                     enabled: !appState.busy && exportProblem() === ""
                     onClicked: {
                         exportSettings.close()
@@ -4678,7 +4834,7 @@ ApplicationWindow {
             width: parent.width
             spacing: 12
             Text {
-                text: "Import an existing .srt / .ass subtitle file or extract an embedded subtitle track from this video."
+                text: "Import an existing .srt / .vtt / .ass subtitle file or extract an embedded subtitle track from this video."
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
                 color: window.inkSecondary
@@ -4780,7 +4936,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 8
                 SecondaryButton {
-                    text: "Choose .srt or .ass File…"
+                    text: "Choose .srt / .vtt / .ass File…"
                     enabled: !appState.busy
                     onClicked: {
                         importSubsDialog.close()
@@ -4811,24 +4967,27 @@ ApplicationWindow {
                 model: [
                     {
                         id: "recommended",
-                        title: "All 99 Languages + Translation (Recommended)",
-                        desc: "Whisper Turbo Q5 (CoreML NPU + Metal GPU) + M2M100 418M offline translator · ~1.2 GB",
-                        presets: ["turbo-q5", "m2m100"],
-                        asr: "whisper-turbo-q5"
+                        title: "All 99 Languages + NLLB-200 Translation (Recommended)",
+                        desc: "Whisper Turbo Q5 (CoreML NPU + Metal GPU) + NLLB-200 600M INT8 (best Hebrew/Arabic/EU) · ~1.3 GB",
+                        presets: ["turbo-q5", "nllb"],
+                        asr: "whisper-turbo-q5",
+                        tr: "nllb-200-600m"
                     },
                     {
                         id: "fast-eu",
-                        title: "Fastest European / English + Translation",
-                        desc: "NVIDIA Parakeet TDT v3 (Metal GPU · 25 EU langs) + M2M100 418M translator · ~1.1 GB",
-                        presets: ["parakeet-tdt", "m2m100"],
-                        asr: "parakeet-tdt-0-6b-v3"
+                        title: "Fastest European / English + NLLB-200 Translation",
+                        desc: "NVIDIA Parakeet TDT v3 (Metal GPU · 25 EU langs) + NLLB-200 600M INT8 translator · ~1.2 GB",
+                        presets: ["parakeet-tdt", "nllb"],
+                        asr: "parakeet-tdt-0-6b-v3",
+                        tr: "nllb-200-600m"
                     },
                     {
                         id: "lightweight",
                         title: "Lightweight Transcription Only",
                         desc: "Whisper Small Q5 (CoreML NPU + Metal GPU · 99 langs, fast download) · ~350 MB",
                         presets: ["small-q5"],
-                        asr: "whisper-small-q5"
+                        asr: "whisper-small-q5",
+                        tr: ""
                     }
                 ]
                 Rectangle {
@@ -4882,17 +5041,340 @@ ApplicationWindow {
                     enabled: !appState.busy
                     onClicked: {
                         var packs = {
-                            "recommended": {presets: ["turbo-q5", "m2m100"], asr: "whisper-turbo-q5"},
-                            "fast-eu": {presets: ["parakeet-tdt", "m2m100"], asr: "parakeet-tdt-0-6b-v3"},
-                            "lightweight": {presets: ["small-q5"], asr: "whisper-small-q5"}
+                            "recommended": {presets: ["turbo-q5", "nllb"], asr: "whisper-turbo-q5", tr: "nllb-200-600m"},
+                            "fast-eu": {presets: ["parakeet-tdt", "nllb"], asr: "parakeet-tdt-0-6b-v3", tr: "nllb-200-600m"},
+                            "lightweight": {presets: ["small-q5"], asr: "whisper-small-q5", tr: ""}
                         }
                         var chosen = packs[onboardingDialog.selectedPack] || packs["recommended"]
-                        send({
+                        var req = {
                             action: "install_preset_bundle",
                             presets: chosen.presets,
                             default_asr: chosen.asr
-                        })
+                        }
+                        if (chosen.tr) req.default_translation = chosen.tr
+                        send(req)
                         onboardingDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: batchImportDialog
+        title: "Import Multiple Videos"
+        width: 540
+        onOpened: {
+            batchSourceLangPicker.currentIndex = 0
+            batchImportTargetsPicker.selectedCodes = ["en"]
+            batchImportTargetsPicker.searchQuery = ""
+        }
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Text {
+                text: "Importing " + pendingBatchImportUrls.length + " video(s) into your library with shared language settings:"
+                font.weight: Font.DemiBold
+                color: window.inkPrimary
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Math.min(110, batchFileListCol.implicitHeight + 14)
+                radius: 8
+                color: window.bgCanvas
+                border.color: window.borderSubtle
+                border.width: 1
+                clip: true
+                ScrollView {
+                    id: batchImportScroll
+                    anchors.fill: parent
+                    anchors.margins: 7
+                    ColumnLayout {
+                        id: batchFileListCol
+                        width: batchImportScroll.availableWidth
+                        spacing: 3
+                        Repeater {
+                            model: pendingBatchImportUrls
+                            Text {
+                                required property string modelData
+                                text: "• " + decodeURIComponent(modelData.split("/").pop())
+                                font.pixelSize: 12
+                                color: window.inkSecondary
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+                }
+            }
+            Text { text: "Spoken language"; font.weight: Font.Medium; color: window.inkSecondary }
+            Dropdown {
+                id: batchSourceLangPicker
+                Layout.fillWidth: true
+                model: window.spokenLanguageOptions()
+                textRole: "label"
+                valueRole: "code"
+                currentIndex: 0
+            }
+            Text { text: "Translate to"; font.weight: Font.Medium; color: window.inkSecondary }
+            TargetLanguagePicker {
+                id: batchImportTargetsPicker
+                Layout.fillWidth: true
+                selectedCodes: ["en"]
+                controlsEnabled: !appState.busy
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                SecondaryButton { text: "Cancel"; onClicked: batchImportDialog.close() }
+                PrimaryButton {
+                    text: "Import " + pendingBatchImportUrls.length + " Videos"
+                    enabled: !appState.busy && pendingBatchImportUrls.length > 0
+                    onClicked: {
+                        send({
+                            action: "batch_import",
+                            paths: pendingBatchImportUrls,
+                            source: batchSourceLangPicker.currentValue || "auto",
+                            targets: batchImportTargetsPicker.selectedCodes.join(",")
+                        })
+                        batchImportDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: batchQueueDialog
+        title: "Batch Processing Queue"
+        width: 640
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: "Select videos to process sequentially on your Mac:"
+                    font.weight: Font.Medium
+                    color: window.inkSecondary
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+                SecondaryButton {
+                    text: "+ Add Videos…"
+                    implicitHeight: 30
+                    enabled: !appState.busy
+                    onClicked: batchVideoDialog.open()
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                GhostButton {
+                    text: "Select Unprocessed"
+                    implicitHeight: 28
+                    onClicked: {
+                        var list = appState.history || []
+                        selectedBatchIds = list.filter(function(p) { return p.status !== "ready" }).map(function(p) { return p.id })
+                    }
+                }
+                GhostButton {
+                    text: "Select All"
+                    implicitHeight: 28
+                    onClicked: {
+                        var list = appState.history || []
+                        selectedBatchIds = list.map(function(p) { return p.id })
+                    }
+                }
+                GhostButton {
+                    text: "Clear"
+                    implicitHeight: 28
+                    onClicked: selectedBatchIds = []
+                }
+                Item { Layout.fillWidth: true }
+                Rectangle {
+                    implicitHeight: 22
+                    implicitWidth: batchSelLbl.implicitWidth + 14
+                    radius: 11
+                    color: selectedBatchIds.length > 0 ? window.accentSoft : window.bgSubtle
+                    border.color: selectedBatchIds.length > 0 ? "#B6DEC6" : window.borderSubtle
+                    border.width: 1
+                    Text {
+                        id: batchSelLbl
+                        anchors.centerIn: parent
+                        text: selectedBatchIds.length + " selected"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                        color: selectedBatchIds.length > 0 ? window.accentInk : window.inkMuted
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Math.min(260, Math.max(96, batchListCol.implicitHeight + 16))
+                radius: 10
+                color: window.bgCanvas
+                border.color: window.borderSubtle
+                border.width: 1
+                clip: true
+
+                ScrollView {
+                    id: batchQueueScroll
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    ColumnLayout {
+                        id: batchListCol
+                        width: batchQueueScroll.availableWidth
+                        spacing: 6
+
+                        Repeater {
+                            model: appState.history || []
+                            Rectangle {
+                                id: batchRow
+                                required property var modelData
+                                property bool isChecked: selectedBatchIds.indexOf(modelData.id) >= 0
+                                Layout.fillWidth: true
+                                implicitHeight: 44
+                                radius: 8
+                                color: isChecked ? window.accentSoft : window.bgCard
+                                border.color: isChecked ? "#9FD0B4" : window.borderSubtle
+                                border.width: 1
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: toggleBatchId(batchRow.modelData.id)
+                                }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 10
+                                    spacing: 10
+
+                                    StyledCheckBox {
+                                        checked: batchRow.isChecked
+                                        onClicked: toggleBatchId(batchRow.modelData.id)
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 1
+                                        Text {
+                                            text: batchRow.modelData.title
+                                            font.weight: Font.Medium
+                                            font.pixelSize: 13
+                                            color: window.inkPrimary
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                        Text {
+                                            text: stamp(batchRow.modelData.duration_ms)
+                                                + " · " + languageName(batchRow.modelData.source_language)
+                                                + (batchRow.modelData.target_languages && batchRow.modelData.target_languages.length
+                                                    ? (" → " + batchRow.modelData.target_languages.join(", "))
+                                                    : "")
+                                            font.pixelSize: 11
+                                            color: window.inkMuted
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+                                    StatusPill { statusText: batchRow.modelData.status }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: !appState.history || appState.history.length === 0
+                            text: "Your library is empty. Click \"+ Add Videos…\" or drop multiple videos onto the window."
+                            color: window.inkMuted
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                            Layout.margins: 8
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 40
+                radius: 8
+                color: window.bgSubtle
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 8
+                    spacing: 8
+                    Text {
+                        text: "ASR: " + selectedAsrId + "  ·  Translation: " + selectedTranslationId
+                            + (detectSpeakers.checked ? "  ·  Diarization ON" : "")
+                        font.pixelSize: 12
+                        color: window.inkSecondary
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    GhostButton {
+                        text: "Settings…"
+                        implicitHeight: 28
+                        onClicked: settingsDialog.open()
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                StyledCheckBox {
+                    id: batchAutoExport
+                    text: "Auto-export subtitle file next to each video"
+                    checked: true
+                    Layout.fillWidth: true
+                }
+                Dropdown {
+                    id: batchExportFmt
+                    enabled: batchAutoExport.checked
+                    Layout.preferredWidth: 145
+                    model: [
+                        {code: "srt", label: "SRT (.srt)"},
+                        {code: "vtt", label: "WebVTT (.vtt)"},
+                        {code: "ass", label: "ASS (.ass)"}
+                    ]
+                    textRole: "label"
+                    valueRole: "code"
+                    currentIndex: 0
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                Item { Layout.fillWidth: true }
+                SecondaryButton { text: "Close"; onClicked: batchQueueDialog.close() }
+                PrimaryButton {
+                    text: "Process Queue (" + selectedBatchIds.length + ")"
+                    enabled: !appState.busy && selectedBatchIds.length > 0
+                    onClicked: {
+                        startedAt = Date.now()
+                        stageStartedAt = startedAt
+                        elapsedSeconds = 0
+                        previousStage = ""
+                        send({
+                            action: "batch_process",
+                            projects: selectedBatchIds.slice(),
+                            active_project: snapshot ? snapshot.project.id : "",
+                            options: processingOptions(null),
+                            auto_export: batchAutoExport.checked,
+                            export_format: batchExportFmt.currentValue || "srt"
+                        })
+                        batchQueueDialog.close()
                     }
                 }
             }

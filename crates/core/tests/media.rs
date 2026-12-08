@@ -120,3 +120,67 @@ async fn extraction_preserves_internal_timestamp_gaps() {
         "The internal one-second gap must remain silent"
     );
 }
+
+#[tokio::test]
+#[ignore = "Requires ffmpeg and ffprobe; run with --ignored"]
+async fn mux_soft_subtitles_into_mkv_preserves_streams_and_adds_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("clip.mkv");
+    let status = std::process::Command::new(media::executable("ffmpeg"))
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=160x90:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-y",
+        ])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let sub_path = dir.path().join("he.ass");
+    let cues = vec![subtitles::Subtitle {
+        start_ms: 200,
+        end_ms: 1800,
+        text: "שלום עולם!".into(),
+        speaker: Some("Alice".into()),
+        color: Some("#FFE066".into()),
+    }];
+    subtitles::export_verified(
+        &sub_path,
+        &cues,
+        "ass",
+        &ExportStyle {
+            rtl_fix: true,
+            ..ExportStyle::default()
+        },
+    )
+    .unwrap();
+    let out_mkv = dir.path().join("clip.subbed.he.mkv");
+    let cancel = CancellationToken::new();
+    media::mux_subtitles(&video, &sub_path, &out_mkv, "he", "Hebrew", "ass", &cancel)
+        .await
+        .unwrap();
+    let probed = media::probe(&out_mkv, &cancel).await.unwrap();
+    assert_eq!(probed.subtitle_streams.len(), 1);
+    assert_eq!(probed.subtitle_streams[0].language, "heb");
+    assert_eq!(probed.subtitle_streams[0].codec, "ass");
+    assert!(probed.subtitle_streams[0].text_based);
+    // Non-clobber: muxing again to the same path must fail.
+    assert!(
+        media::mux_subtitles(&video, &sub_path, &out_mkv, "he", "Hebrew", "ass", &cancel)
+            .await
+            .is_err()
+    );
+}

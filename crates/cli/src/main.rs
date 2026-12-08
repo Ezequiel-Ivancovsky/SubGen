@@ -130,7 +130,7 @@ enum ModelCommands {
         preset: String,
     },
     Translation {
-        #[arg(value_parser=["m2m100","madlad"])]
+        #[arg(value_parser=["m2m100","nllb","madlad"])]
         preset: String,
     },
     Nvidia {

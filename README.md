@@ -1,6 +1,6 @@
 # SubsGen
 
-A local-first video subtitle generator and editor written in Rust with a Qt Quick 6 interface. Import MP4, MOV, or MKV videos, recognize speech with hardware-accelerated Whisper (CoreML NPU + Metal GPU) or NVIDIA Parakeet / Nemotron models, identify and color-code speakers with Nemotron 3 Diarization, translate offline with M2M100 or MADLAD, edit alongside live video playback and waveform scrubbing, and export verified SRT or styled ASS files.
+A local-first video subtitle generator and editor written in Rust with a Qt Quick 6 interface. Import MP4, MOV, or MKV videos (single or batch), recognize speech with hardware-accelerated Whisper (CoreML NPU + Metal GPU) or NVIDIA Parakeet / Nemotron models, identify and color-code speakers with Nemotron 3 Diarization, translate offline with NLLB-200, M2M100, or MADLAD, edit alongside live video playback and interactive waveform scrubbing, and export verified SRT, WebVTT (`.vtt`), styled ASS, or losslessly soft-muxed MKV/MP4 videos.
 
 Media, transcripts, and edits stay on your computer. Once models are downloaded, everything runs 100% offline.
 
@@ -10,16 +10,18 @@ Media, transcripts, and edits stay on your computer. Once models are downloaded,
   - **Whisper** (`small`, `small-q5`, `small-q8`, `turbo`, `turbo-q5`, `turbo-q8`) covering 99 languages, with bundled Silero VAD span packing (`<= 29.5s` packed encoder batches), Metal Flash Attention, and automatic **CoreML Apple Neural Engine (ANE)** encoder acceleration on Apple Silicon.
   - **NVIDIA Parakeet TDT 0.6B v3** (25 European languages), **Parakeet CTC 1.1B** (English), and **Nemotron 3.5 ASR** via the isolated native `nemo-speech` runtime in offline batched mode with shared-model concurrency.
 - **Offline multilingual translation**
-  - **M2M100 418M INT8** (fast) and **MADLAD-400 3B INT8** (higher quality) via native CTranslate2 + SentencePiece.
+  - **NLLB-200 600M INT8** (recommended — strong Hebrew, Arabic, and European quality), **M2M100 418M INT8** (fast), and **MADLAD-400 3B INT8** (large) via native CTranslate2 + SentencePiece.
   - Batched multi-replica CPU decoding with beam search (`beam_size=2`), repetition penalty (`1.15`), 3-gram repeat blocking, and input-scaled decoding length limits to prevent hallucination loops.
   - **Concurrent pipelining**: on multi-window videos with GPU/ANE recognition, translation begins on CPU as soon as the first ASR windows finish.
 - **Modern Studio UI**
-  - Dedicated **Video Library** page (thumbnails, search, status filters) and two-column **Studio Editor** with native OS menus and in-app MKV/MP4/MOV playback + paused-state scrubbing via Qt FFmpeg Multimedia.
+  - Dedicated **Video Library** page (thumbnails, search, status filters, trash removal with confirmation, and **Batch Processing Queue** with multi-video drop/import and optional auto-export) and two-column **Studio Editor** with native OS menus and in-app MKV/MP4/MOV playback + paused-state scrubbing via Qt FFmpeg Multimedia.
+  - **First-run Quick Setup Wizard** and **Models Manager** with per-model disk usage and one-click uninstall.
+  - **Full Subtitle Studio Editing**: Split at playhead, Merge with next, Insert/Delete cue, Global/From-Cue Time Shift, Find & Replace, Import existing `.srt`/`.vtt`/`.ass` files or extract embedded MKV subtitle tracks, interactive zoomable waveform with draggable cue edges, and keyboard shortcuts (`Space`, `←/→`, `⌘↑/⌘↓`, `⌘K`, `⌘⇧M`, `⌘F`, `⌘⇧T`, `⌘⇧L`).
   - Interactive spoken and target **language pickers** (chip + searchable dropdown — no manual comma-separated code typing).
-  - **Confidence scoring & quick review**: Whisper cues compute weakest-content-word-weighted confidence scores so even a single uncertain word inside a sentence flags in orange (`< 65%`), with one-click **`Low conf`** and **`⚠ Warnings`** filters.
+  - **Confidence scoring & quick review**: Whisper cues compute weakest-content-word-weighted confidence scores so uncertain words are underlined inline and shown as clickable chips, with one-click **`Low conf`** and **`⚠ Warnings`** filters.
   - **Smooth editing**: silent, non-locking local SQLite autosave that preserves cursor position and focus while typing, plus persistent Undo/Redo.
   - **Speakers & Colors**: rename speakers and assign optional per-speaker subtitle colors (palette swatches or native color picker), previewed live on the video overlay and exported as named `[V4+ Styles]` in `.ass`.
-  - **Smart export**: pre-populated filenames based on original video title and language(s) (e.g. `<video>.es.srt`, `<video>.en-es.ass`) with editable destination, format selector, and round-trip verification without overwriting existing files.
+  - **Smart export & Lossless Soft-Sub Mux**: pre-populated filenames (e.g. `<video>.es.srt`, `<video>.he.vtt`, `<video>.en-he.ass`), RTL Unicode BiDi punctuation handling for Hebrew/Arabic, round-trip verification, and **Mux into Video…** to losslessly embed toggleable soft-subtitle tracks into new `.mkv` or `.mp4` files (`-c copy`) without re-encoding or overwriting originals.
 
 ## Build and Run
 
@@ -71,13 +73,13 @@ The default worker without the `translation` feature reports translation as unav
 
 ## First Use
 
-1. Open **Models** and install a recognition model — for example **Whisper Turbo Q5** (recommended for all 99 languages, runs on CoreML NPU + Metal GPU) or **Parakeet TDT v3** (fastest for 25 European languages) — plus **M2M100 418M** (or **MADLAD 3B**) if you want translations, and optionally **Speaker Diarization**.
-2. Click **+ Open Video** (or drag and drop a video anywhere onto the window), pick the audio stream, spoken language, target translation languages, recognition model, and output folder.
+1. Use the **Quick Setup Wizard** (or open **Models**) to install a recognition model — for example **Whisper Turbo Q5** (all 99 languages, CoreML NPU + Metal GPU) or **Parakeet TDT v3** (fastest for 25 European languages) — plus **NLLB-200 600M** (or **M2M100 418M** / **MADLAD 3B**) for offline translation, and optionally **Speaker Diarization**.
+2. Click **+ Open Video** (or drag and drop one or more videos anywhere onto the window — dropping multiple videos opens the **Batch Queue**), pick spoken & target languages, and click **Process** (or **Batch Queue…** to process multiple videos sequentially with optional auto-export).
 3. Click **Process**. Completed windows and translation groups are checkpointed; cancelling preserves finished work and clicking **Process** resumes where you left off.
 4. Click any subtitle cue to seek directly to it (even while paused). Edit text, timestamps, speakers, or language overrides — edits autosave silently in SQLite with full Undo/Redo across restarts.
 5. Use **`Low conf · N`** to jump straight to uncertain Whisper recognition cues (highlighted in orange) and **`⚠ Warnings · N`** to review fast reading speed or long lines.
 6. Use **Assign…** and **Names & Colors…** to label speakers and assign optional subtitle colors.
-7. Click **Export…**, pick the language track, format (`.srt` or `.ass`), and optional bilingual mode, then confirm or adjust the suggested filename in the save dialog.
+7. Click **Export…**, pick the language track, format (`.srt`, `.vtt`, or `.ass`), optional RTL BiDi fix, and bilingual mode, then choose **Export Subtitle…** or **Mux into Video…** (lossless `.mkv`/`.mp4` soft-subtitle track).
 
 ## Acceleration & Performance
 
@@ -112,11 +114,11 @@ The default worker without the `translation` feature reports translation as unav
 subsgen doctor
 subsgen models whisper turbo-q5          # tiny | small | small-q5 | small-q8 | turbo | turbo-q5 | turbo-q8
 subsgen models nvidia parakeet-tdt       # nemotron | parakeet-tdt | parakeet-ctc | diarization
-subsgen models translation m2m100        # m2m100 | madlad
+subsgen models translation nllb          # nllb | m2m100 | madlad
 subsgen import video.mkv --source auto --targets es,he
 subsgen history
-subsgen process PROJECT_ID --asr-model whisper-turbo-q5 --asr-device auto --translation-device cpu --threads 8
-subsgen export PROJECT_ID subtitles.srt --language es
+subsgen process PROJECT_ID --asr-model whisper-turbo-q5 --translation-model nllb-200-600m --asr-device auto --translation-device cpu --threads 8
+subsgen export PROJECT_ID subtitles.vtt --language es
 subsgen export PROJECT_ID bilingual.ass --language he --bilingual
 subsgen show PROJECT_ID
 subsgen backup backup.sqlite3
