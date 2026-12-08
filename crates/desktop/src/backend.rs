@@ -39,7 +39,7 @@ impl Default for BackendRust {
     fn default() -> Self {
         let (tx, rx) = mpsc::sync_channel(64);
         let root = Store::default_root().unwrap_or_else(|_| PathBuf::from(".subsgen"));
-        let view = json!({"history":[],"snapshot":null,"models":[],"busy":false,"progress":0,"stage":"","message":"Ready","error":"","waveform":[],"probe":null,"manifest":null,"capabilities":null});
+        let view = json!({"history":[],"snapshot":null,"models":[],"models_total_bytes":0,"subtitle_streams":[],"onboarding_dismissed":false,"busy":false,"progress":0,"stage":"","message":"Ready","error":"","waveform":[],"probe":null,"manifest":null,"capabilities":null});
         let mut result = Self {
             state: QString::from(view.to_string()),
             root,
@@ -54,13 +54,19 @@ impl Default for BackendRust {
             .and_then(|b| serde_json::from_slice::<ProcessingOptions>(&b).ok())
             .unwrap_or_default();
         result.view["settings"] = json!(settings);
+        let onboarding_dismissed = std::fs::read(result.root.join("onboarding.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<bool>(&b).ok())
+            .unwrap_or(false);
+        result.view["onboarding_dismissed"] = json!(onboarding_dismissed);
         match Store::open(&result.root) {
             Ok(store) => {
                 let _ = store.recover_jobs();
                 let projects = store.list("").unwrap_or_default();
                 result.view["history"] = history_values(&store, "").unwrap_or(json!([]));
-                result.view["models"] =
-                    json!(models::installed(&result.root.join("models")).unwrap_or_default());
+                let (models_json, total_bytes) = models_values(&result.root);
+                result.view["models"] = models_json;
+                result.view["models_total_bytes"] = json!(total_bytes);
                 // Lazily generate v2 non-black posters in the background for older projects
                 // without marking the UI busy.
                 let missing: Vec<Project> = projects
@@ -110,6 +116,34 @@ impl Default for BackendRust {
         }
         result.state = QString::from(result.view.to_string());
         result
+    }
+}
+fn models_values(root: &std::path::Path) -> (Value, u64) {
+    let models_dir = root.join("models");
+    let installed = models::installed(&models_dir).unwrap_or_default();
+    let mut total_bytes = 0u64;
+    let items: Vec<Value> = installed
+        .into_iter()
+        .map(|m| {
+            let bytes = models::disk_usage(&models_dir, &m.id);
+            total_bytes = total_bytes.saturating_add(bytes);
+            let mut v = json!(m);
+            v["disk_bytes"] = json!(bytes);
+            v
+        })
+        .collect();
+    (json!(items), total_bytes)
+}
+async fn fetch_preset_manifest(preset: &str) -> anyhow::Result<models::ModelDescriptor> {
+    if preset == "m2m100" || preset == "madlad" {
+        models::translation_manifest(preset).await
+    } else if matches!(
+        preset,
+        "nemotron" | "parakeet-tdt" | "parakeet-ctc" | "diarization"
+    ) {
+        models::nemotron_manifest(preset)
+    } else {
+        models::whisper_manifest(preset).await
     }
 }
 fn path(v: &Value) -> anyhow::Result<PathBuf> {
@@ -214,23 +248,106 @@ impl ffi::Backend {
             self.set_state(state);
             return;
         }
+        if request["action"] == "dismiss_onboarding" {
+            let _ = models::write_json(&self.rust().root.join("onboarding.json"), &true);
+            self.as_mut().rust_mut().view["onboarding_dismissed"] = json!(true);
+            let state = QString::from(self.rust().view.to_string());
+            self.as_mut().set_state(state);
+            return;
+        }
         // Fast local cue edits run silently without toggling `busy`, so typing
         // in the subtitle editor never locks controls, steals focus, or flashes progress.
-        if request["action"] == "edit" {
+        if matches!(
+            request["action"].as_str(),
+            Some(
+                "edit"
+                    | "split_cue"
+                    | "merge_cues"
+                    | "insert_cue"
+                    | "delete_cue"
+                    | "shift_cues"
+                    | "find_replace"
+            )
+        ) {
             let root = self.rust().root.clone();
             let outcome: anyhow::Result<Value> = (|| {
+                use anyhow::Context;
                 let mut store = Store::open(&root)?;
                 let id = request["project"].as_str().unwrap_or("");
-                let mut cue: Cue = serde_json::from_value(request["cue"].clone())?;
-                subtitles::annotate(&mut cue);
-                let language = request["language"].as_str().filter(|s| *s != "source");
-                let snapshot =
-                    store.edit_cue(id, cue, language, request["translation"].as_str())?;
+                let action = request["action"].as_str().unwrap_or("");
+                let (snapshot, message, select_cue_id): (ProjectSnapshot, String, Option<String>) =
+                    match action {
+                        "edit" => {
+                            let mut cue: Cue = serde_json::from_value(request["cue"].clone())?;
+                            subtitles::annotate(&mut cue);
+                            let language = request["language"].as_str().filter(|s| *s != "source");
+                            let snap = store.edit_cue(
+                                id,
+                                cue,
+                                language,
+                                request["translation"].as_str(),
+                            )?;
+                            (snap, "Saved".into(), None)
+                        }
+                        "split_cue" => {
+                            let cue_id = request["cue_id"].as_str().context("Missing cue_id")?;
+                            let split_ms = request["split_ms"].as_i64();
+                            let (snap, second_id) = store.split_cue(id, cue_id, split_ms)?;
+                            (snap, "Cue split".into(), Some(second_id))
+                        }
+                        "merge_cues" => {
+                            let cue_id = request["cue_id"].as_str().context("Missing cue_id")?;
+                            let snap = store.merge_cues(id, cue_id)?;
+                            (snap, "Cues merged".into(), Some(cue_id.to_string()))
+                        }
+                        "insert_cue" => {
+                            let start_ms = request["start_ms"].as_i64().unwrap_or(0);
+                            let end_ms = request["end_ms"].as_i64().unwrap_or(start_ms + 2000);
+                            let text = request["text"].as_str().unwrap_or("");
+                            let (snap, new_id) = store.insert_cue(id, start_ms, end_ms, text)?;
+                            (snap, "Subtitle cue added".into(), Some(new_id))
+                        }
+                        "delete_cue" => {
+                            let cue_id = request["cue_id"].as_str().context("Missing cue_id")?;
+                            let snap = store.delete_cue(id, cue_id)?;
+                            (snap, "Cue deleted".into(), None)
+                        }
+                        "shift_cues" => {
+                            let delta_ms = request["delta_ms"].as_i64().unwrap_or(0);
+                            let from_ms = request["from_ms"].as_i64();
+                            let (snap, count) = store.shift_cues(id, delta_ms, from_ms)?;
+                            let msg = if count == 0 {
+                                "No cues matched shift range".into()
+                            } else {
+                                format!("Shifted {count} cue(s) by {delta_ms:+} ms")
+                            };
+                            (snap, msg, None)
+                        }
+                        "find_replace" => {
+                            let find = request["find"].as_str().unwrap_or("");
+                            let replace = request["replace"].as_str().unwrap_or("");
+                            let language = request["language"].as_str();
+                            let case_sensitive =
+                                request["case_sensitive"].as_bool().unwrap_or(false);
+                            let (snap, count) =
+                                store.find_replace(id, find, replace, language, case_sensitive)?;
+                            let msg = if count == 0 {
+                                format!("No matches found for \"{find}\"")
+                            } else {
+                                format!("Replaced {count} occurrence(s)")
+                            };
+                            (snap, msg, None)
+                        }
+                        _ => unreachable!(),
+                    };
                 let mut result = json!({
                     "snapshot": snapshot,
                     "error": "",
-                    "message": "Saved",
+                    "message": message,
                 });
+                if let Some(cid) = select_cue_id {
+                    result["select_cue_id"] = json!(cid);
+                }
                 if let Ok(history) =
                     history_values(&store, request["search"].as_str().unwrap_or(""))
                 {
@@ -248,7 +365,7 @@ impl ffi::Backend {
                 }
                 Err(e) => {
                     self.as_mut().rust_mut().view["error"] = json!(e.to_string());
-                    self.as_mut().rust_mut().view["message"] = json!("Could not save edit");
+                    self.as_mut().rust_mut().view["message"] = json!("Could not apply edit");
                 }
             }
             let state = QString::from(self.rust().view.to_string());
@@ -492,10 +609,13 @@ async fn handle(
                 request["cache"].as_bool().unwrap_or(false),
                 request["exports"].as_bool().unwrap_or(false),
             )?;
-            result["snapshot"] = Value::Null;
-            result["waveform"] = json!([]);
-            result["media_url"] = json!("");
-            result["message"] = json!("Project deleted. The original video was preserved.");
+            if request["is_current"].as_bool().unwrap_or(true) {
+                result["snapshot"] = Value::Null;
+                result["waveform"] = json!([]);
+                result["media_url"] = json!("");
+            }
+            result["message"] =
+                json!("Project removed from library. The original video was preserved.");
         }
         "backup" => {
             store.backup(&path(&request["path"])?)?;
@@ -506,16 +626,7 @@ async fn handle(
         }
         "model_info" => {
             let preset = request["preset"].as_str().unwrap_or("small");
-            result["manifest"] = json!(if preset == "m2m100" || preset == "madlad" {
-                models::translation_manifest(preset).await?
-            } else if matches!(
-                preset,
-                "nemotron" | "parakeet-tdt" | "parakeet-ctc" | "diarization"
-            ) {
-                models::nemotron_manifest(preset)?
-            } else {
-                models::whisper_manifest(preset).await?
-            });
+            result["manifest"] = json!(fetch_preset_manifest(preset).await?);
         }
         "model_manifest" => {
             let manifest: models::ModelDescriptor =
@@ -530,9 +641,108 @@ async fn handle(
             result["manifest"] = Value::Null;
             result["message"] = json!("Model installed; available offline");
         }
+        "remove_model" => {
+            let model_id = request["model_id"].as_str().context("Missing model_id")?;
+            models::remove(&root.join("models"), model_id)?;
+            result["message"] = json!(format!("Uninstalled {model_id}"));
+        }
+        "install_preset_bundle" => {
+            let presets: Vec<String> = request["presets"]
+                .as_array()
+                .context("Missing presets list")?
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            let models_dir = root.join("models");
+            let total = presets.len().max(1);
+            for (idx, preset) in presets.iter().enumerate() {
+                anyhow::ensure!(!cancel.is_cancelled(), "Cancelled");
+                let _ = tx.try_send(json!({
+                    "stage": "download",
+                    "progress": idx as f64 / total as f64,
+                    "message": format!("Preparing {preset} ({}/{total})…", idx + 1)
+                }));
+                let manifest = fetch_preset_manifest(preset).await?;
+                if models::resolve(&models_dir, &manifest.id).is_ok() {
+                    continue;
+                }
+                let name = manifest.name.clone();
+                models::install(&models_dir, &manifest, cancel, |fraction| {
+                    let overall = (idx as f64 + fraction) / total as f64;
+                    let _ = tx.try_send(json!({
+                        "stage": "download",
+                        "progress": overall.clamp(0.0, 1.0),
+                        "message": format!("Downloading {name} ({}/{total})", idx + 1)
+                    }));
+                })
+                .await?;
+            }
+            if let Some(default_asr) = request["default_asr"].as_str() {
+                let mut prefs = std::fs::read(root.join("settings.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<ProcessingOptions>(&b).ok())
+                    .unwrap_or_default();
+                prefs.asr_model = default_asr.to_string();
+                models::write_json(&root.join("settings.json"), &prefs)?;
+                result["settings"] = json!(prefs);
+            }
+            let _ = models::write_json(&root.join("onboarding.json"), &true);
+            result["onboarding_dismissed"] = json!(true);
+            result["message"] = json!("Recommended models installed and ready offline");
+        }
+        "probe_subtitles" => {
+            let snapshot = store.load(id)?;
+            let streams = if snapshot.project.media_path.is_file() {
+                media::probe(&snapshot.project.media_path, cancel)
+                    .await
+                    .map(|info| info.subtitle_streams)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            result["subtitle_streams"] = json!(streams);
+        }
+        "import_subtitles_file" => {
+            let p = path(&request["path"])?;
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .context("Select a .srt or .ass subtitle file")?;
+            anyhow::ensure!(
+                ext == "srt" || ext == "ass",
+                "Only .srt and .ass files are supported"
+            );
+            let text = std::fs::read_to_string(&p)
+                .with_context(|| format!("Cannot read {}", p.display()))?;
+            let subs = subtitles::parse(&text, &ext)?;
+            let target_lang = request["language"].as_str();
+            let (snapshot, count) = store.import_subtitles(id, subs, target_lang)?;
+            result = snapshot_value(&store, snapshot);
+            result["message"] = json!(format!(
+                "Imported {count} subtitles from {}",
+                p.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+            ));
+        }
+        "import_subtitles_stream" => {
+            let snapshot = store.load(id)?;
+            let stream = request["stream"]
+                .as_u64()
+                .context("Missing subtitle stream index")? as u32;
+            let subs =
+                media::extract_subtitle_track(&snapshot.project.media_path, stream, cancel).await?;
+            let target_lang = request["language"].as_str();
+            let (snapshot, count) = store.import_subtitles(id, subs, target_lang)?;
+            result = snapshot_value(&store, snapshot);
+            result["message"] = json!(format!(
+                "Extracted and imported {count} subtitles from video"
+            ));
+        }
         _ => anyhow::bail!("Unknown action"),
     }
     result["history"] = history_values(&store, request["search"].as_str().unwrap_or(""))?;
-    result["models"] = json!(models::installed(&root.join("models"))?);
+    let (models_json, total_bytes) = models_values(root);
+    result["models"] = models_json;
+    result["models_total_bytes"] = json!(total_bytes);
     Ok(result)
 }

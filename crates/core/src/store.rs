@@ -544,6 +544,466 @@ impl Store {
         }
         Ok(after)
     }
+    fn commit_snapshot_edit(
+        &mut self,
+        before: &ProjectSnapshot,
+        after: &mut ProjectSnapshot,
+    ) -> Result<()> {
+        let id = before.project.id.clone();
+        after.project.revision = before.project.revision + 1;
+        after.project.updated_at = now();
+        self.connection.execute_batch("SAVEPOINT studio_edit")?;
+        let result = (|| -> Result<()> {
+            self.save(after, Some(before.project.revision))?;
+            self.connection
+                .execute("DELETE FROM edits WHERE project_id=?1 AND undone=1", [&id])?;
+            self.connection.execute(
+                "INSERT INTO edits(project_id,before_json,after_json) VALUES(?1,?2,?3)",
+                params![
+                    &id,
+                    serde_json::to_string(before)?,
+                    serde_json::to_string(after)?
+                ],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.connection.execute_batch("RELEASE studio_edit")?,
+            Err(e) => {
+                self.connection
+                    .execute_batch("ROLLBACK TO studio_edit; RELEASE studio_edit")?;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    pub fn split_cue(
+        &mut self,
+        id: &str,
+        cue_id: &str,
+        split_ms: Option<i64>,
+    ) -> Result<(ProjectSnapshot, String)> {
+        let _guard = self.idle_guard()?;
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let index = after
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .context("Cue not found")?;
+        let orig = after.cues[index].clone();
+        ensure!(
+            orig.end_ms - orig.start_ms >= 200,
+            "Cue is too short to split (minimum 200 ms)"
+        );
+        let pivot = split_ms
+            .filter(|&t| t >= orig.start_ms + 100 && t <= orig.end_ms - 100)
+            .unwrap_or((orig.start_ms + orig.end_ms) / 2);
+        let mut first = orig.clone();
+        first.end_ms = pivot;
+        first.edited = true;
+        let mut second = Cue {
+            id: new_id(),
+            start_ms: pivot,
+            end_ms: orig.end_ms,
+            source_text: String::new(),
+            source_language: orig.source_language.clone(),
+            confidence: orig.confidence,
+            low_confidence_words: orig.low_confidence_words.clone(),
+            warnings: vec![],
+            edited: true,
+            speaker_ids: orig.speaker_ids.clone(),
+            speakers_edited: orig.speakers_edited,
+        };
+        let parts = crate::subtitles::distribute_translation(
+            &orig.source_text.replace('\n', " "),
+            &[&first, &second],
+        );
+        first.source_text = parts
+            .first()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| orig.source_text.clone());
+        second.source_text = parts
+            .get(1)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| orig.source_text.clone());
+        crate::subtitles::annotate(&mut first);
+        crate::subtitles::annotate(&mut second);
+        let second_id = second.id.clone();
+        after.cues[index] = first.clone();
+        after.cues.insert(index + 1, second.clone());
+        for track in &mut after.tracks {
+            if let Some(pos) = track.cues.iter().position(|t| t.cue_id == orig.id) {
+                let tr = track.cues[pos].clone();
+                let tparts = crate::subtitles::distribute_translation(
+                    &tr.text.replace('\n', " "),
+                    &[&first, &second],
+                );
+                track.cues[pos].text = tparts
+                    .first()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| tr.text.clone());
+                track.cues[pos].stale = true;
+                track.cues.push(Translation {
+                    cue_id: second_id.clone(),
+                    text: tparts
+                        .get(1)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(tr.text),
+                    model_id: tr.model_id,
+                    source_revision: before.project.revision + 1,
+                    edited: false,
+                    stale: true,
+                });
+            }
+        }
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok((after, second_id))
+    }
+    pub fn merge_cues(&mut self, id: &str, cue_id: &str) -> Result<ProjectSnapshot> {
+        let _guard = self.idle_guard()?;
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let index = after
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .context("Cue not found")?;
+        ensure!(
+            index + 1 < after.cues.len(),
+            "Select a cue that has a following cue to merge with"
+        );
+        let second = after.cues.remove(index + 1);
+        let first = &mut after.cues[index];
+        first.end_ms = first.end_ms.max(second.end_ms);
+        let combined = format!(
+            "{} {}",
+            first.source_text.replace('\n', " ").trim(),
+            second.source_text.replace('\n', " ").trim()
+        );
+        first.source_text = crate::subtitles::wrap_text(combined.trim(), 42);
+        first.confidence = match (first.confidence, second.confidence) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        for w in second.low_confidence_words {
+            if !first.low_confidence_words.contains(&w) {
+                first.low_confidence_words.push(w);
+            }
+        }
+        for sid in second.speaker_ids {
+            if !first.speaker_ids.contains(&sid) {
+                first.speaker_ids.push(sid);
+            }
+        }
+        first.speakers_edited = first.speakers_edited || second.speakers_edited;
+        first.edited = true;
+        crate::subtitles::annotate(first);
+        let first_id = first.id.clone();
+        for track in &mut after.tracks {
+            let second_tr = track
+                .cues
+                .iter()
+                .position(|t| t.cue_id == second.id)
+                .map(|p| track.cues.remove(p));
+            if let Some(first_tr) = track.cues.iter_mut().find(|t| t.cue_id == first_id) {
+                if let Some(s_tr) = second_tr {
+                    let joined = format!(
+                        "{} {}",
+                        first_tr.text.replace('\n', " ").trim(),
+                        s_tr.text.replace('\n', " ").trim()
+                    );
+                    first_tr.text = crate::subtitles::wrap_text(joined.trim(), 42);
+                }
+                first_tr.stale = true;
+            } else if let Some(mut s_tr) = second_tr {
+                s_tr.cue_id = first_id.clone();
+                s_tr.stale = true;
+                track.cues.push(s_tr);
+            }
+        }
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok(after)
+    }
+    pub fn insert_cue(
+        &mut self,
+        id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        text: &str,
+    ) -> Result<(ProjectSnapshot, String)> {
+        let _guard = self.idle_guard()?;
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let dur = after.project.duration_ms;
+        ensure!(dur >= 100, "Video duration is too short");
+        let start = start_ms.clamp(0, (dur - 100).max(0));
+        let end = end_ms.clamp((start + 100).min(dur), dur);
+        ensure!(end > start, "Invalid cue timing");
+        let body = if text.trim().is_empty() {
+            "New subtitle"
+        } else {
+            text.trim()
+        };
+        let mut cue = Cue::new(start, end, body);
+        cue.edited = true;
+        crate::subtitles::annotate(&mut cue);
+        let cue_id = cue.id.clone();
+        let pos = after
+            .cues
+            .iter()
+            .position(|c| c.start_ms > start)
+            .unwrap_or(after.cues.len());
+        after.cues.insert(pos, cue);
+        if after.project.status == "imported" {
+            after.project.status = "transcribed".into();
+        }
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok((after, cue_id))
+    }
+    pub fn delete_cue(&mut self, id: &str, cue_id: &str) -> Result<ProjectSnapshot> {
+        let _guard = self.idle_guard()?;
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let pos = after
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .context("Cue not found")?;
+        after.cues.remove(pos);
+        for track in &mut after.tracks {
+            track.cues.retain(|t| t.cue_id != cue_id);
+        }
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok(after)
+    }
+    pub fn shift_cues(
+        &mut self,
+        id: &str,
+        delta_ms: i64,
+        from_ms: Option<i64>,
+    ) -> Result<(ProjectSnapshot, usize)> {
+        let _guard = self.idle_guard()?;
+        ensure!(delta_ms != 0, "Shift offset must be non-zero");
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let dur = after.project.duration_ms;
+        let mut shifted = 0usize;
+        for cue in &mut after.cues {
+            if from_ms.is_some_and(|f| cue.start_ms < f) {
+                continue;
+            }
+            let mut s = (cue.start_ms + delta_ms).clamp(0, (dur - 100).max(0));
+            let mut e = (cue.end_ms + delta_ms).clamp(100.min(dur), dur);
+            if e <= s {
+                e = (s + 100).min(dur);
+                if e <= s {
+                    s = (e - 100).max(0);
+                }
+            }
+            cue.start_ms = s;
+            cue.end_ms = e;
+            cue.edited = true;
+            crate::subtitles::annotate(cue);
+            shifted += 1;
+        }
+        if shifted == 0 {
+            return Ok((before, 0));
+        }
+        after.cues.sort_by_key(|c| c.start_ms);
+        if let Some(analysis) = after.speaker_analysis.as_mut() {
+            analysis.turns.retain_mut(|turn| {
+                if from_ms.is_some_and(|f| turn.start_ms < f) {
+                    return true;
+                }
+                let s = (turn.start_ms + delta_ms).clamp(0, dur);
+                let e = (turn.end_ms + delta_ms).clamp(0, dur);
+                if e > s {
+                    turn.start_ms = s;
+                    turn.end_ms = e;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok((after, shifted))
+    }
+    pub fn find_replace(
+        &mut self,
+        id: &str,
+        find: &str,
+        replace: &str,
+        language: Option<&str>,
+        case_sensitive: bool,
+    ) -> Result<(ProjectSnapshot, usize)> {
+        let _guard = self.idle_guard()?;
+        ensure!(!find.is_empty(), "Search text cannot be empty");
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let mut total = 0usize;
+        let target_lang = language.filter(|l| !l.is_empty() && *l != "source");
+        if let Some(lang) = target_lang {
+            let track = after
+                .tracks
+                .iter_mut()
+                .find(|t| t.language == lang)
+                .context("Translation track not found")?;
+            for tr in &mut track.cues {
+                let (next, count) = replace_text(&tr.text, find, replace, case_sensitive);
+                if count > 0 {
+                    tr.text = next;
+                    tr.edited = true;
+                    tr.stale = false;
+                    total += count;
+                }
+            }
+        } else {
+            let mut modified_ids = Vec::new();
+            for cue in &mut after.cues {
+                let (next, count) = replace_text(&cue.source_text, find, replace, case_sensitive);
+                if count > 0 {
+                    cue.source_text = next;
+                    cue.edited = true;
+                    crate::subtitles::annotate(cue);
+                    modified_ids.push(cue.id.clone());
+                    total += count;
+                }
+            }
+            if !modified_ids.is_empty() {
+                for track in &mut after.tracks {
+                    for tr in &mut track.cues {
+                        if modified_ids.contains(&tr.cue_id) {
+                            tr.stale = true;
+                        }
+                    }
+                }
+            }
+        }
+        if total == 0 {
+            return Ok((before, 0));
+        }
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok((after, total))
+    }
+    pub fn import_subtitles(
+        &mut self,
+        id: &str,
+        imported: Vec<crate::subtitles::Subtitle>,
+        target_language: Option<&str>,
+    ) -> Result<(ProjectSnapshot, usize)> {
+        let _guard = self.idle_guard()?;
+        ensure!(!imported.is_empty(), "No subtitles found to import");
+        let before = self.load(id)?;
+        let mut after = before.clone();
+        let dur = after.project.duration_ms;
+        let target_lang = target_language.filter(|l| !l.is_empty() && *l != "source");
+        if let Some(lang) = target_lang {
+            validate_language(lang)?;
+            ensure!(
+                !after.cues.is_empty(),
+                "Import or transcribe original subtitles before importing a translation track"
+            );
+            let mut tr_cues = Vec::with_capacity(after.cues.len());
+            for (i, cue) in after.cues.iter().enumerate() {
+                // Match by greatest temporal overlap; fall back to same index when counts match.
+                let matched = imported
+                    .iter()
+                    .filter_map(|sub| {
+                        let overlap = cue.end_ms.min(sub.end_ms) - cue.start_ms.max(sub.start_ms);
+                        (overlap > 0).then_some((overlap, sub))
+                    })
+                    .max_by_key(|(ov, _)| *ov)
+                    .map(|(_, sub)| sub)
+                    .or_else(|| (imported.len() == after.cues.len()).then(|| &imported[i]));
+                if let Some(sub) = matched {
+                    tr_cues.push(Translation {
+                        cue_id: cue.id.clone(),
+                        text: sub.text.trim().to_string(),
+                        model_id: "imported".into(),
+                        source_revision: before.project.revision + 1,
+                        edited: true,
+                        stale: false,
+                    });
+                }
+            }
+            let count = tr_cues.len();
+            ensure!(
+                count > 0,
+                "Imported subtitles did not overlap any existing cue timings"
+            );
+            if !after.project.target_languages.iter().any(|l| l == lang) {
+                after.project.target_languages.push(lang.to_string());
+            }
+            after.tracks.retain(|t| t.language != lang);
+            after.tracks.push(TranslationTrack {
+                language: lang.to_string(),
+                cues: tr_cues,
+            });
+            after.project.status = "ready".into();
+            self.commit_snapshot_edit(&before, &mut after)?;
+            return Ok((after, count));
+        }
+
+        // Import as primary source subtitle track
+        let mut new_cues = Vec::with_capacity(imported.len());
+        let mut new_speakers: Vec<Speaker> = Vec::new();
+        for sub in imported {
+            let start = sub.start_ms.clamp(0, dur);
+            let end = sub.end_ms.clamp(0, dur);
+            if end <= start || sub.text.trim().is_empty() {
+                continue;
+            }
+            let mut cue = Cue::new(start, end, sub.text.trim());
+            cue.edited = true;
+            if let Some(label) = sub
+                .speaker
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let sp_id =
+                    if let Some(existing) = new_speakers.iter_mut().find(|s| s.label == label) {
+                        if existing.color.is_none() {
+                            existing.color = sub.color.clone();
+                        }
+                        existing.id.clone()
+                    } else {
+                        let sid = format!("speaker-{}", new_speakers.len() + 1);
+                        new_speakers.push(Speaker {
+                            id: sid.clone(),
+                            label: label.to_string(),
+                            color: sub.color.clone(),
+                        });
+                        sid
+                    };
+                cue.speaker_ids.push(sp_id);
+                cue.speakers_edited = true;
+            }
+            crate::subtitles::annotate(&mut cue);
+            new_cues.push(cue);
+        }
+        ensure!(
+            !new_cues.is_empty(),
+            "No imported subtitles fell within the video duration"
+        );
+        new_cues.sort_by_key(|c| c.start_ms);
+        let count = new_cues.len();
+        after.cues = new_cues;
+        after.tracks.clear();
+        if !new_speakers.is_empty() {
+            after.speakers = new_speakers;
+            after.speaker_analysis = None;
+        }
+        after.project.status = "transcribed".into();
+        self.commit_snapshot_edit(&before, &mut after)?;
+        Ok((after, count))
+    }
     pub fn undo_redo(&mut self, id: &str, redo: bool) -> Result<ProjectSnapshot> {
         let sql = if redo {
             "SELECT id,after_json FROM edits WHERE project_id=?1 AND undone=1 ORDER BY id ASC LIMIT 1"
@@ -746,4 +1206,58 @@ impl Store {
         self.clear_edit_history(id)?;
         Ok(s)
     }
+}
+
+fn replace_text(haystack: &str, needle: &str, repl: &str, case_sensitive: bool) -> (String, usize) {
+    if needle.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    if case_sensitive {
+        let count = haystack.matches(needle).count();
+        if count == 0 {
+            return (haystack.to_string(), 0);
+        }
+        return (haystack.replace(needle, repl), count);
+    }
+    // Unicode-safe case-insensitive replacement scanning char-by-char.
+    let needle_lower: Vec<char> = needle.to_lowercase().chars().collect();
+    if needle_lower.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    let mut count = 0;
+    while i < hay_chars.len() {
+        let mut matched_len = None;
+        let mut k = 0;
+        let mut j = i;
+        while k < needle_lower.len() && j < hay_chars.len() {
+            let mut lc = hay_chars[j].1.to_lowercase();
+            let mut ok = true;
+            for ch in lc.by_ref() {
+                if k >= needle_lower.len() || ch != needle_lower[k] {
+                    ok = false;
+                    break;
+                }
+                k += 1;
+            }
+            if !ok {
+                break;
+            }
+            j += 1;
+        }
+        if k == needle_lower.len() {
+            matched_len = Some(j - i);
+        }
+        if let Some(len) = matched_len {
+            out.push_str(repl);
+            i += len;
+            count += 1;
+        } else {
+            out.push(hay_chars[i].1);
+            i += 1;
+        }
+    }
+    (out, count)
 }

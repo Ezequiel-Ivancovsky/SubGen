@@ -128,10 +128,33 @@ fn word_confidence(subword_probs: &[f32]) -> f32 {
     (log_sum / subword_probs.len() as f32).exp().clamp(0.0, 1.0)
 }
 
-fn segment_confidence(tokens: &[PackedToken], no_speech_prob: f32) -> Option<f32> {
+fn analyze_confidence(tokens: &[PackedToken], no_speech_prob: f32) -> (Option<f32>, Vec<String>) {
     let mut word_scores: Vec<f32> = Vec::new();
-    let mut current_word: Vec<f32> = Vec::new();
+    let mut low_words: Vec<String> = Vec::new();
+    let mut current_word_probs: Vec<f32> = Vec::new();
+    let mut current_word_text = String::new();
     let mut fallback_probs: Vec<f32> = Vec::new();
+
+    let flush_word =
+        |probs: &mut Vec<f32>, text: &mut String, scores: &mut Vec<f32>, low: &mut Vec<String>| {
+            if probs.is_empty() {
+                text.clear();
+                return;
+            }
+            let score = word_confidence(probs);
+            scores.push(score);
+            if score < LOW_CONFIDENCE_THRESHOLD {
+                let clean = text
+                    .trim()
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+                    .to_string();
+                if !clean.is_empty() && !low.contains(&clean) {
+                    low.push(clean);
+                }
+            }
+            probs.clear();
+            text.clear();
+        };
 
     for tok in tokens {
         if !tok.probability.is_finite() || tok.probability < 0.0 {
@@ -143,17 +166,25 @@ fn segment_confidence(tokens: &[PackedToken], no_speech_prob: f32) -> Option<f32
         let starts_space = tok.text.chars().next().is_some_and(char::is_whitespace);
         let has_alnum = tok.text.chars().any(char::is_alphanumeric);
 
-        if (starts_space || !has_alnum) && !current_word.is_empty() {
-            word_scores.push(word_confidence(&current_word));
-            current_word.clear();
+        if starts_space || !has_alnum {
+            flush_word(
+                &mut current_word_probs,
+                &mut current_word_text,
+                &mut word_scores,
+                &mut low_words,
+            );
         }
         if has_alnum {
-            current_word.push(prob);
+            current_word_probs.push(prob);
+            current_word_text.push_str(tok.text.trim_start());
         }
     }
-    if !current_word.is_empty() {
-        word_scores.push(word_confidence(&current_word));
-    }
+    flush_word(
+        &mut current_word_probs,
+        &mut current_word_text,
+        &mut word_scores,
+        &mut low_words,
+    );
 
     let base = if !word_scores.is_empty() {
         let mean = word_scores.iter().sum::<f32>() / word_scores.len() as f32;
@@ -164,7 +195,7 @@ fn segment_confidence(tokens: &[PackedToken], no_speech_prob: f32) -> Option<f32
     } else if !fallback_probs.is_empty() {
         fallback_probs.iter().sum::<f32>() / fallback_probs.len() as f32
     } else {
-        return None;
+        return (None, vec![]);
     };
 
     let adjusted = if no_speech_prob.is_finite() && no_speech_prob > 0.6 {
@@ -172,7 +203,7 @@ fn segment_confidence(tokens: &[PackedToken], no_speech_prob: f32) -> Option<f32
     } else {
         base
     };
-    Some(adjusted.clamp(0.0, 1.0))
+    (Some(adjusted.clamp(0.0, 1.0)), low_words)
 }
 
 /// Remap a Whisper segment emitted on a packed audio batch back onto the original
@@ -190,7 +221,7 @@ pub fn remap_packed_segment(
     if trimmed.is_empty() || spans.is_empty() || seg_end_ms <= seg_start_ms {
         return vec![];
     }
-    let overall_conf = segment_confidence(tokens, no_speech_prob);
+    let (overall_conf, overall_low_words) = analyze_confidence(tokens, no_speech_prob);
     let mut overlapping: Vec<&PackedSpan> = spans
         .iter()
         .filter(|s| s.packed_end_ms > seg_start_ms && s.packed_start_ms < seg_end_ms)
@@ -243,6 +274,7 @@ pub fn remap_packed_segment(
             trimmed,
         );
         cue.confidence = overall_conf;
+        cue.low_confidence_words = overall_low_words;
         return if bound_to_speech(&mut cue, s.orig_start_ms, s.orig_end_ms) {
             vec![cue]
         } else {
@@ -301,7 +333,9 @@ pub fn remap_packed_segment(
                 map_packed_time(s, raw_e.min(s.packed_end_ms)),
                 text,
             );
-            cue.confidence = segment_confidence(&group.tokens, no_speech_prob).or(overall_conf);
+            let (group_conf, group_low_words) = analyze_confidence(&group.tokens, no_speech_prob);
+            cue.confidence = group_conf.or(overall_conf);
+            cue.low_confidence_words = group_low_words;
             if bound_to_speech(&mut cue, s.orig_start_ms, s.orig_end_ms) {
                 cues.push(cue);
             }
@@ -637,6 +671,52 @@ fn unescape_ass(s: &str) -> Result<String> {
     }
     Ok(out)
 }
+pub fn is_rtl_language(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "he" | "iw" | "ar" | "fa" | "ur" | "yi"
+    )
+}
+fn has_rtl_chars(line: &str) -> bool {
+    line.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x05FF | 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF
+        )
+    })
+}
+/// Anchor RTL lines (Hebrew, Arabic, Persian, Urdu) with Unicode Right-to-Left Marks (RLM)
+/// so neutral punctuation (., ?, !, ", -) stays on the correct visual side across players
+/// while leaving LTR lines (e.g. English in bilingual ASS) untouched.
+pub fn apply_rtl_bidi(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let clean = line.trim_end_matches('\r');
+            if has_rtl_chars(clean) {
+                let mut out = String::with_capacity(clean.len() + 6);
+                if !clean.starts_with('\u{200F}') {
+                    out.push('\u{200F}');
+                }
+                out.push_str(clean);
+                if !clean.ends_with('\u{200F}') {
+                    out.push('\u{200F}');
+                }
+                out
+            } else {
+                clean.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn formatted_export_text(text: &str, style: &ExportStyle) -> String {
+    let clean = text.replace('\r', "");
+    if style.rtl_fix {
+        apply_rtl_bidi(&clean)
+    } else {
+        clean
+    }
+}
 pub fn serialize(cues: &[Subtitle], format: &str, style: &ExportStyle) -> Result<String> {
     ensure!(!cues.is_empty(), "No subtitles to export");
     for cue in cues {
@@ -656,7 +736,7 @@ pub fn serialize(cues: &[Subtitle], format: &str, style: &ExportStyle) -> Result
                     i + 1,
                     timestamp(c.start_ms, false),
                     timestamp(c.end_ms, false),
-                    c.text.replace('\r', "")
+                    formatted_export_text(&c.text, style)
                 ));
             }
             Ok(out)
@@ -747,7 +827,7 @@ pub fn serialize(cues: &[Subtitle], format: &str, style: &ExportStyle) -> Result
                     timestamp(c.end_ms, true),
                     style_name,
                     speaker_field,
-                    escape_ass(&c.text)
+                    escape_ass(&formatted_export_text(&c.text, style))
                 ));
             }
             Ok(out)
@@ -761,10 +841,19 @@ pub fn parse(text: &str, format: &str) -> Result<Vec<Subtitle>> {
     match format {
         "srt" => {
             for block in text.trim().split("\n\n") {
-                let mut lines = block.lines();
-                lines.next().context("Missing cue number")?.parse::<u32>()?;
-                let timing = lines.next().context("Missing timing")?;
-                let (start, end) = timing.split_once(" --> ").context("Invalid SRT timing")?;
+                if block.trim().is_empty() {
+                    continue;
+                }
+                let mut lines = block.lines().skip_while(|l| l.trim().is_empty());
+                let first = lines.next().context("Missing cue number")?;
+                let timing = if first.contains(" --> ") {
+                    first
+                } else {
+                    first.trim().parse::<u32>()?;
+                    lines.next().context("Missing timing")?
+                };
+                let (start, end_raw) = timing.split_once(" --> ").context("Invalid SRT timing")?;
+                let end = end_raw.split_whitespace().next().unwrap_or(end_raw);
                 result.push(Subtitle {
                     start_ms: parse_time(start, false)?,
                     end_ms: parse_time(end, false)?,
@@ -853,7 +942,7 @@ pub fn export_verified(
             ensure!(
                 expected.start_ms / precision == actual.start_ms / precision
                     && expected.end_ms / precision == actual.end_ms / precision
-                    && expected.text.replace('\r', "") == actual.text,
+                    && formatted_export_text(&expected.text, style) == actual.text,
                 "Export round-trip validation failed"
             );
         }
@@ -1100,8 +1189,10 @@ mod tests {
             mk(" here", 0.95),
             mk(".", 0.35),
         ];
-        let clean_conf = segment_confidence(&clean, 0.05).unwrap();
+        let (clean_conf, clean_low) = analyze_confidence(&clean, 0.05);
+        let clean_conf = clean_conf.unwrap();
         assert!(clean_conf > 0.85, "clean_conf was {clean_conf}");
+        assert!(clean_low.is_empty(), "clean_low was {clean_low:?}");
 
         // A single low-confidence content word ("cane") inside a long fluent sentence MUST flag.
         let misheard = vec![
@@ -1124,10 +1215,35 @@ mod tests {
             mk("work", 0.97),
             mk(".", 0.50),
         ];
-        let misheard_conf = segment_confidence(&misheard, 0.05).unwrap();
+        let (misheard_conf, misheard_low) = analyze_confidence(&misheard, 0.05);
+        let misheard_conf = misheard_conf.unwrap();
         assert!(
             misheard_conf < LOW_CONFIDENCE_THRESHOLD,
             "misheard_conf {misheard_conf} should be below {LOW_CONFIDENCE_THRESHOLD}"
         );
+        assert_eq!(misheard_low, vec!["cane".to_string()]);
+    }
+    #[test]
+    fn rtl_bidi_anchors_hebrew_lines_only_and_round_trips() {
+        let bilingual = "Hello world!\nשלום עולם!";
+        let fixed = apply_rtl_bidi(bilingual);
+        let lines: Vec<_> = fixed.lines().collect();
+        assert_eq!(lines[0], "Hello world!");
+        assert_eq!(lines[1], "\u{200F}שלום עולם!\u{200F}");
+
+        let cues = vec![Subtitle {
+            start_ms: 1000,
+            end_ms: 3000,
+            text: bilingual.into(),
+            speaker: None,
+            color: None,
+        }];
+        let style = ExportStyle {
+            rtl_fix: true,
+            ..ExportStyle::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        export_verified(&dir.path().join("rtl.srt"), &cues, "srt", &style).unwrap();
+        export_verified(&dir.path().join("rtl.ass"), &cues, "ass", &style).unwrap();
     }
 }

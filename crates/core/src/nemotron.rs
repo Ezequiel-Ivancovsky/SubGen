@@ -365,7 +365,7 @@ pub fn transcript(bytes: &[u8], language: &str, duration: i64) -> Result<RawTran
         language
     };
     let mut cues: Vec<Cue> = vec![];
-    let mut conf_acc: Vec<Vec<f32>> = vec![];
+    let mut conf_acc: Vec<Vec<(String, f32)>> = vec![];
     let cjk = matches!(detected, "zh" | "ja");
     for word in raw.words {
         let text = word.word.trim();
@@ -392,7 +392,7 @@ pub fn transcript(bytes: &[u8], language: &str, duration: i64) -> Result<RawTran
             let mut probs = Vec::new();
             if let Some(p) = word.confidence.filter(|p| p.is_finite()) {
                 if text.chars().any(char::is_alphanumeric) {
-                    probs.push(p.clamp(0.0, 1.0));
+                    probs.push((text.to_string(), p.clamp(0.0, 1.0)));
                 }
             }
             conf_acc.push(probs);
@@ -407,16 +407,26 @@ pub fn transcript(bytes: &[u8], language: &str, duration: i64) -> Result<RawTran
                 word.confidence.filter(|p| p.is_finite()),
             ) {
                 if text.chars().any(char::is_alphanumeric) {
-                    acc.push(p.clamp(0.0, 1.0));
+                    acc.push((text.to_string(), p.clamp(0.0, 1.0)));
                 }
             }
         }
     }
     for (cue, probs) in cues.iter_mut().zip(conf_acc) {
         if !probs.is_empty() {
-            let mean = probs.iter().sum::<f32>() / probs.len() as f32;
-            let min_word = probs.iter().copied().fold(1.0_f32, f32::min);
+            let mean = probs.iter().map(|(_, p)| *p).sum::<f32>() / probs.len() as f32;
+            let min_word = probs.iter().map(|(_, p)| *p).fold(1.0_f32, f32::min);
             cue.confidence = Some((0.35 * mean + 0.65 * min_word).clamp(0.0, 1.0));
+            for (w, p) in probs {
+                if p < subtitles::LOW_CONFIDENCE_THRESHOLD {
+                    let clean = w
+                        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+                        .to_string();
+                    if !clean.is_empty() && !cue.low_confidence_words.contains(&clean) {
+                        cue.low_confidence_words.push(clean);
+                    }
+                }
+            }
         }
         cue.source_text = subtitles::wrap_text(&cue.source_text, 42);
         subtitles::annotate(cue);

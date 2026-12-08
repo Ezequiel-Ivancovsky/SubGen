@@ -60,7 +60,7 @@ fn milliseconds(value: Option<&Value>) -> i64 {
 }
 pub async fn probe(path: &Path, cancel: &CancellationToken) -> Result<MediaInfo> {
     ensure!(path.is_file(), "Video file is missing");
-    let bytes=checked_output(Command::new(executable("ffprobe")).args(["-v","error","-show_entries","format=duration,start_time:stream=index,codec_type,codec_name,channels,start_time:stream_tags=language","-of","json"]).arg(path),cancel).await?;
+    let bytes=checked_output(Command::new(executable("ffprobe")).args(["-v","error","-show_entries","format=duration,start_time:stream=index,codec_type,codec_name,channels,start_time:stream_tags=language,title","-of","json"]).arg(path),cancel).await?;
     let v: Value = serde_json::from_slice(&bytes)?;
     let start = milliseconds(v.pointer("/format/start_time"));
     let duration_ms = milliseconds(v.pointer("/format/duration"));
@@ -89,10 +89,55 @@ pub async fn probe(path: &Path, cancel: &CancellationToken) -> Result<MediaInfo>
         })
         .collect::<Vec<_>>();
     ensure!(!audio_streams.is_empty(), "This video has no audio stream");
+    let subtitle_streams = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "subtitle")
+        .map(|s| {
+            let codec = s["codec_name"].as_str().unwrap_or("unknown").to_string();
+            let text_based = matches!(
+                codec.as_str(),
+                "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
+            );
+            SubtitleStream {
+                index: s["index"].as_u64().unwrap_or(0) as u32,
+                codec,
+                language: s
+                    .pointer("/tags/language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("und")
+                    .into(),
+                title: s
+                    .pointer("/tags/title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into(),
+                text_based,
+            }
+        })
+        .collect::<Vec<_>>();
     Ok(MediaInfo {
         duration_ms,
         audio_streams,
+        subtitle_streams,
     })
+}
+
+pub async fn extract_subtitle_track(
+    media_path: &Path,
+    stream_index: u32,
+    cancel: &CancellationToken,
+) -> Result<Vec<crate::subtitles::Subtitle>> {
+    ensure!(media_path.is_file(), "Source video file is missing");
+    let bytes = checked_output(
+        Command::new(executable("ffmpeg"))
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(media_path)
+            .args(["-map", &format!("0:{stream_index}"), "-f", "srt", "-"]),
+        cancel,
+    )
+    .await?;
+    let text = String::from_utf8(bytes).context("Extracted subtitle stream is not valid UTF-8")?;
+    crate::subtitles::parse(&text, "srt")
 }
 
 pub async fn extract(

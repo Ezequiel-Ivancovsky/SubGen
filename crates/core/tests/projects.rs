@@ -489,3 +489,84 @@ fn parakeet_preflight_validates_languages_without_requiring_vad() {
     let report_ctc_es = pipeline::preflight(dir.path(), &s, &ctc_opts);
     assert!(report_ctc_es.errors.iter().any(|e| e.contains("English")));
 }
+
+#[test]
+fn studio_cue_ops_find_replace_import_and_model_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let mut s = fixture(&mut store);
+    s.project.duration_ms = 60_000;
+    s.cues = vec![
+        Cue::new(1000, 5000, "Dude I cane straight here"),
+        Cue::new(6000, 9000, "Cane back later"),
+    ];
+    s.tracks.clear();
+    store.save(&s, Some(s.project.revision)).unwrap();
+    let id = s.project.id.clone();
+
+    // Split cue 0 at 3000ms
+    let (s, second_id) = store.split_cue(&id, &s.cues[0].id, Some(3000)).unwrap();
+    assert_eq!(s.cues.len(), 3);
+    assert_eq!(s.cues[0].end_ms, 3000);
+    assert_eq!(s.cues[1].start_ms, 3000);
+    assert_eq!(s.cues[1].id, second_id);
+
+    // Merge cues 0 and 1 back together
+    let s = store.merge_cues(&id, &s.cues[0].id).unwrap();
+    assert_eq!(s.cues.len(), 2);
+    assert_eq!(s.cues[0].start_ms, 1000);
+    assert_eq!(s.cues[0].end_ms, 5000);
+
+    // Insert and delete cue
+    let (s, new_id) = store.insert_cue(&id, 5100, 5800, "Inserted line").unwrap();
+    assert_eq!(s.cues.len(), 3);
+    assert_eq!(s.cues[1].id, new_id);
+    let s = store.delete_cue(&id, &new_id).unwrap();
+    assert_eq!(s.cues.len(), 2);
+
+    // Shift cues by +500ms
+    let (s, shifted) = store.shift_cues(&id, 500, None).unwrap();
+    assert_eq!(shifted, 2);
+    assert_eq!(s.cues[0].start_ms, 1500);
+    assert_eq!(s.cues[1].end_ms, 9500);
+
+    // Case-insensitive Find & Replace ("cane" -> "came")
+    let (s, replaced) = store
+        .find_replace(&id, "cane", "came", Some("source"), false)
+        .unwrap();
+    assert_eq!(replaced, 2);
+    assert!(s.cues[0].source_text.contains("came"));
+    assert!(s.cues[1].source_text.contains("came"));
+
+    // Undo restores previous text
+    let undone = store.undo_redo(&id, false).unwrap();
+    assert!(undone.cues[0].source_text.contains("cane"));
+
+    // Import subtitles with ASS speaker colors
+    let imported = vec![subtitles::Subtitle {
+        start_ms: 2000,
+        end_ms: 4500,
+        text: "Imported dialogue".into(),
+        speaker: Some("Alice".into()),
+        color: Some("#FFE066".into()),
+    }];
+    let (s, count) = store.import_subtitles(&id, imported, None).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(s.cues.len(), 1);
+    assert_eq!(s.speakers.len(), 1);
+    assert_eq!(s.speakers[0].color.as_deref(), Some("#FFE066"));
+
+    // Model disk usage & remove
+    let mdir = dir.path().join("models").join("demo-model");
+    std::fs::create_dir_all(&mdir).unwrap();
+    std::fs::write(mdir.join("weights.bin"), vec![0u8; 4096]).unwrap();
+    assert_eq!(
+        models::disk_usage(&dir.path().join("models"), "demo-model"),
+        4096
+    );
+    models::remove(&dir.path().join("models"), "demo-model").unwrap();
+    assert_eq!(
+        models::disk_usage(&dir.path().join("models"), "demo-model"),
+        0
+    );
+}

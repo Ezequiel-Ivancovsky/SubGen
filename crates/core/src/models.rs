@@ -120,6 +120,44 @@ pub fn installed(root: &Path) -> Result<Vec<ModelDescriptor>> {
     }
     Ok(result)
 }
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return path.metadata().map(|m| m.len()).unwrap_or(0);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size(&p));
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+pub fn disk_usage(root: &Path, id: &str) -> u64 {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return 0;
+    }
+    let folder = root.join(id);
+    if folder.is_dir() {
+        dir_size(&folder)
+    } else {
+        0
+    }
+}
+pub fn remove(root: &Path, id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "Invalid model identifier"
+    );
+    let folder = root.join(id);
+    ensure!(folder.is_dir(), "Model {id} is not installed");
+    std::fs::remove_dir_all(&folder)?;
+    Ok(())
+}
 pub fn resolve(root: &Path, id: &str) -> Result<(ModelDescriptor, PathBuf)> {
     if id == "silero-vad" && !root.join(id).join("manifest.json").is_file() {
         let mut candidates = Vec::new();

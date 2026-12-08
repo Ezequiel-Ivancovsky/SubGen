@@ -635,6 +635,12 @@ ApplicationWindow {
                 onTriggered: videoDialog.open()
             }
             Action {
+                text: "Import Subtitles (.srt / .ass / MKV)…"
+                shortcut: "Ctrl+I"
+                enabled: !!snapshot && !appState.busy
+                onTriggered: openImportSubtitlesDialog()
+            }
+            Action {
                 text: "Export Subtitles…"
                 shortcut: "Ctrl+E"
                 enabled: !!snapshot && cues.length > 0 && !appState.busy
@@ -667,6 +673,50 @@ ApplicationWindow {
                 enabled: !!snapshot && !appState.busy
                 onTriggered: send({action: "redo", project: snapshot.project.id})
             }
+            MenuSeparator {}
+            Action {
+                text: "Find & Replace…"
+                shortcut: "Ctrl+F"
+                enabled: !!snapshot && cues.length > 0 && !appState.busy
+                onTriggered: findReplaceDialog.open()
+            }
+            Action {
+                text: "Shift Timings…"
+                shortcut: "Ctrl+Shift+T"
+                enabled: !!snapshot && cues.length > 0 && !appState.busy
+                onTriggered: shiftDialog.open()
+            }
+            MenuSeparator {}
+            Action {
+                text: "Split Cue at Playhead"
+                shortcut: "Ctrl+K"
+                enabled: !!currentCue && !appState.busy
+                onTriggered: splitCurrentCue()
+            }
+            Action {
+                text: "Merge with Next Cue"
+                shortcut: "Ctrl+Shift+M"
+                enabled: !!currentCue && selected >= 0 && selected + 1 < cues.length && !appState.busy
+                onTriggered: mergeCurrentCue()
+            }
+            Action {
+                text: "Add Cue at Playhead"
+                shortcut: "Ctrl+N"
+                enabled: !!snapshot && !appState.busy
+                onTriggered: insertCueAtPlayhead()
+            }
+            Action {
+                text: "Delete Selected Cue"
+                enabled: !!currentCue && !appState.busy
+                onTriggered: deleteCurrentCue()
+            }
+            MenuSeparator {}
+            Action {
+                text: "Next Low-Confidence Cue"
+                shortcut: "Ctrl+Shift+L"
+                enabled: !!snapshot && lowConfidenceCount > 0
+                onTriggered: jumpToNextLowConfidence()
+            }
         }
         Menu {
             title: "&Project"
@@ -695,7 +745,7 @@ ApplicationWindow {
             Action {
                 text: "Delete Project…"
                 enabled: !!snapshot && !appState.busy
-                onTriggered: removeDialog.open()
+                onTriggered: confirmRemoveProject(snapshot.project.id, snapshot.project.title)
             }
         }
         Menu {
@@ -716,6 +766,10 @@ ApplicationWindow {
                 text: "Models…"
                 shortcut: "Ctrl+M"
                 onTriggered: modelsDialog.open()
+            }
+            Action {
+                text: "Quick Setup Wizard…"
+                onTriggered: onboardingDialog.open()
             }
             Action {
                 text: "Processing Settings…"
@@ -753,6 +807,14 @@ ApplicationWindow {
     property color overlayColor: "white"
     property string activeCueId: ""
     property string colorPickerSpeakerId: ""
+    property string pendingRemoveModelId: ""
+    property string pendingRemoveModelName: ""
+    property string pendingRemoveProjectId: ""
+    property string pendingRemoveProjectTitle: ""
+    property string importSubTarget: "source"
+    property string importSubLang: "es"
+    property bool waveZoomed: true
+    property string lastHandledSelectCueId: ""
     readonly property var speakerPalette: [
         "#FFE066", "#74C0FC", "#8CE99A", "#FFA94D",
         "#F783AC", "#B197FC", "#66D9E8", "#FF8787"
@@ -1103,6 +1165,142 @@ ApplicationWindow {
             if (names) overlay = names + ": " + overlay
         }
     }
+    function isRtlLanguage(code) {
+        if (!code) return false
+        var c = code.toLowerCase()
+        return c === "he" || c === "iw" || c === "ar" || c === "fa" || c === "ur" || c === "yi"
+    }
+    function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return "0 MB"
+        if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + " GB"
+        if (bytes >= 1e6) return (bytes / 1e6).toFixed(0) + " MB"
+        return Math.max(1, Math.round(bytes / 1e3)) + " KB"
+    }
+    function escapeHtml(s) {
+        return (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    }
+    function escapeRegex(s) {
+        return (s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    }
+    function highlightedSourceHtml(cue) {
+        if (!cue) return ""
+        var text = cue.source_text || ""
+        var words = cue.low_confidence_words || []
+        if (!words.length) return escapeHtml(text).replace(/\n/g, "<br/>")
+        var escapedWords = words
+            .filter(function(w) { return w && w.length > 0 })
+            .map(function(w) { return escapeRegex(w) })
+        if (!escapedWords.length) return escapeHtml(text).replace(/\n/g, "<br/>")
+        var rx = new RegExp("(" + escapedWords.join("|") + ")", "gi")
+        var parts = text.split(rx)
+        var out = ""
+        for (var i = 0; i < parts.length; i++) {
+            var seg = escapeHtml(parts[i])
+            if (i % 2 === 1) {
+                out += "<u><font color=\"#C2410C\"><b>" + seg + "</b></font></u>"
+            } else {
+                out += seg
+            }
+        }
+        return out.replace(/\n/g, "<br/>")
+    }
+    function isTyping() {
+        var f = window.activeFocusItem
+        if (!f) return false
+        var name = f.toString()
+        return name.indexOf("TextInput") >= 0
+            || name.indexOf("TextEdit") >= 0
+            || name.indexOf("TextField") >= 0
+            || name.indexOf("TextArea") >= 0
+            || name.indexOf("SpinBox") >= 0
+    }
+    function selectStepCue(delta) {
+        if (!cues.length) return
+        var next = selected < 0 ? 0 : Math.max(0, Math.min(cues.length - 1, selected + delta))
+        selectCue(next)
+    }
+    function jumpToNextLowConfidence() {
+        if (!cues.length || lowConfidenceCount === 0) return
+        var start = selected >= 0 ? (selected + 1) % cues.length : 0
+        for (var off = 0; off < cues.length; off++) {
+            var idx = (start + off) % cues.length
+            if (isLowConfidence(cues[idx])) {
+                selectCue(idx)
+                return
+            }
+        }
+    }
+    function splitCurrentCue() {
+        if (!snapshot || !currentCue || appState.busy) return
+        if (dirty) saveCue()
+        var pivot = (player.position >= currentCue.start_ms + 100 && player.position <= currentCue.end_ms - 100)
+            ? Math.round(player.position)
+            : null
+        send({
+            action: "split_cue",
+            project: snapshot.project.id,
+            cue_id: currentCue.id,
+            split_ms: pivot
+        })
+    }
+    function mergeCurrentCue() {
+        if (!snapshot || !currentCue || selected < 0 || selected + 1 >= cues.length || appState.busy) return
+        if (dirty) saveCue()
+        send({
+            action: "merge_cues",
+            project: snapshot.project.id,
+            cue_id: currentCue.id
+        })
+    }
+    function insertCueAtPlayhead() {
+        if (!snapshot || appState.busy) return
+        if (dirty) saveCue()
+        var pos = Math.max(0, Math.round(player.position))
+        var dur = snapshot.project.duration_ms || 60000
+        var start = Math.min(pos, Math.max(0, dur - 1500))
+        var end = Math.min(dur, start + 2000)
+        send({
+            action: "insert_cue",
+            project: snapshot.project.id,
+            start_ms: start,
+            end_ms: end,
+            text: "New subtitle"
+        })
+    }
+    function deleteCurrentCue() {
+        if (!snapshot || !currentCue || appState.busy) return
+        dirty = false
+        autosave.stop()
+        send({
+            action: "delete_cue",
+            project: snapshot.project.id,
+            cue_id: currentCue.id
+        })
+    }
+    function openImportSubtitlesDialog() {
+        if (!snapshot || appState.busy) return
+        if (dirty) saveCue()
+        send({action: "probe_subtitles", project: snapshot.project.id})
+        importSubsDialog.open()
+    }
+    function confirmRemoveProject(projectId, projectTitle) {
+        if (!projectId || appState.busy) return
+        pendingRemoveProjectId = projectId
+        pendingRemoveProjectTitle = projectTitle || ""
+        removeDialog.open()
+    }
+    function selectWordInSource(word) {
+        if (!word) return
+        var idx = sourceEdit.text.toLowerCase().indexOf(word.toLowerCase())
+        if (idx >= 0) {
+            sourceEdit.forceActiveFocus()
+            sourceEdit.select(idx, idx + word.length)
+        }
+    }
+    function hasAnyAsrModel() {
+        var list = appState.models || []
+        return list.some(function(m) { return m.family === "whisper" || m.family === "nemotron" })
+    }
     function process(range) {
         startedAt = Date.now()
         stageStartedAt = startedAt
@@ -1125,11 +1323,49 @@ ApplicationWindow {
         }
         if (!subtitleTracks.some(function(t) { return t.code === track })) track = "source"
         if (!subtitleTracks.some(function(t) { return t.code === exportLanguage })) exportLanguage = "source"
-        if (selected >= cues.length) selected = -1
+        if (appState.select_cue_id && appState.select_cue_id !== lastHandledSelectCueId) {
+            lastHandledSelectCueId = appState.select_cue_id
+            var found = cues.findIndex(function(c) { return c.id === appState.select_cue_id })
+            if (found >= 0) selected = found
+        }
+        if (selected >= cues.length) selected = cues.length - 1
         if (!dirty) loadEditor()
         refreshOverlay()
+        if (wave.visible) wave.requestPaint()
     })
     onTrackChanged: Qt.callLater(function() { loadEditor(); refreshOverlay() })
+    Component.onCompleted: Qt.callLater(function() {
+        if (!appState.onboarding_dismissed && !hasAnyAsrModel()) {
+            onboardingDialog.open()
+        }
+    })
+
+    // ─── Editor Keyboard Shortcuts ────────────────────────────────────────────
+    Shortcut {
+        sequence: "Space"
+        enabled: activePage === "editor" && !!snapshot && !isTyping()
+        onActivated: player.playbackState === MediaPlayer.PlayingState ? player.pause() : player.play()
+    }
+    Shortcut {
+        sequence: "Left"
+        enabled: activePage === "editor" && !!snapshot && !isTyping()
+        onActivated: seekTo(player.position - 2000)
+    }
+    Shortcut {
+        sequence: "Right"
+        enabled: activePage === "editor" && !!snapshot && !isTyping()
+        onActivated: seekTo(player.position + 2000)
+    }
+    Shortcut {
+        sequence: "Ctrl+Up"
+        enabled: activePage === "editor" && !!snapshot && cues.length > 0
+        onActivated: selectStepCue(-1)
+    }
+    Shortcut {
+        sequence: "Ctrl+Down"
+        enabled: activePage === "editor" && !!snapshot && cues.length > 0
+        onActivated: selectStepCue(1)
+    }
     onClosing: function(close) {
         if (dirty || appState.busy) {
             close.accepted = false
@@ -1197,9 +1433,24 @@ ApplicationWindow {
                 font: fontEdit.text,
                 font_size: fontSize.value,
                 alignment: placement.currentIndex === 0 ? 2 : 8,
-                bilingual: bilingual.checked && exportLanguage !== "source"
+                bilingual: bilingual.checked && exportLanguage !== "source",
+                rtl_fix: rtlFixCheck.checked
             }
         })
+    }
+    FileDialog {
+        id: subtitlesFileDialog
+        title: "Import subtitle file (.srt or .ass)"
+        nameFilters: ["Subtitle files (*.srt *.ass)", "All files (*)"]
+        onAccepted: {
+            if (!snapshot) return
+            send({
+                action: "import_subtitles_file",
+                project: snapshot.project.id,
+                path: selectedFile.toString(),
+                language: importSubTarget === "source" ? "source" : importSubLang
+            })
+        }
     }
     FileDialog {
         id: backupDialog
@@ -1693,6 +1944,87 @@ ApplicationWindow {
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: openProject(modelData.id)
                                 }
+
+                                // Trash button (top-right over thumbnail, above cardMouse)
+                                Rectangle {
+                                    id: trashBtn
+                                    anchors.top: parent.top
+                                    anchors.right: parent.right
+                                    anchors.margins: 10
+                                    width: 30
+                                    height: 30
+                                    radius: 8
+                                    color: trashMouse.containsMouse ? window.danger : "#B3101814"
+                                    border.color: trashMouse.containsMouse ? window.danger : "#40FFFFFF"
+                                    border.width: 1
+                                    opacity: cardMouse.containsMouse || trashMouse.containsMouse ? 1.0 : 0.78
+                                    Behavior on color { ColorAnimation { duration: 110 } }
+                                    Behavior on opacity { NumberAnimation { duration: 110 } }
+
+                                    // Crisp minimalist monochrome trash-can glyph
+                                    Item {
+                                        anchors.centerIn: parent
+                                        width: 14
+                                        height: 15
+                                        // Handle
+                                        Rectangle {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            y: 0
+                                            width: 6
+                                            height: 2
+                                            radius: 1
+                                            color: "#FFFFFF"
+                                        }
+                                        // Lid bar
+                                        Rectangle {
+                                            x: 0
+                                            y: 2.5
+                                            width: 14
+                                            height: 1.5
+                                            radius: 0.75
+                                            color: "#FFFFFF"
+                                        }
+                                        // Can body
+                                        Rectangle {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            y: 5
+                                            width: 10
+                                            height: 9.5
+                                            radius: 1.5
+                                            color: "transparent"
+                                            border.color: "#FFFFFF"
+                                            border.width: 1.5
+                                            Rectangle {
+                                                x: 2.75
+                                                y: 2
+                                                width: 1.25
+                                                height: 5
+                                                radius: 0.5
+                                                color: "#FFFFFF"
+                                            }
+                                            Rectangle {
+                                                x: 6
+                                                y: 2
+                                                width: 1.25
+                                                height: 5
+                                                radius: 0.5
+                                                color: "#FFFFFF"
+                                            }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: trashMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        enabled: !appState.busy
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: confirmRemoveProject(modelData.id, modelData.title)
+                                    }
+                                    ToolTip.visible: trashMouse.containsMouse
+                                    ToolTip.delay: 350
+                                    ToolTip.text: "Remove from library"
+                                }
                             }
                         }
                     }
@@ -1771,6 +2103,28 @@ ApplicationWindow {
                                     x: moreBtn.width - width
                                     y: moreBtn.height + 6
                                     Action {
+                                        text: "Import subtitles (.srt / .ass / MKV)…"
+                                        onTriggered: openImportSubtitlesDialog()
+                                    }
+                                    Action {
+                                        text: "Find & replace…"
+                                        enabled: cues.length > 0
+                                        onTriggered: findReplaceDialog.open()
+                                    }
+                                    Action {
+                                        text: "Shift timings…"
+                                        enabled: cues.length > 0
+                                        onTriggered: shiftDialog.open()
+                                    }
+                                    MenuSeparator {
+                                        padding: 4
+                                        contentItem: Rectangle {
+                                            implicitWidth: 210
+                                            implicitHeight: 1
+                                            color: window.borderSubtle
+                                        }
+                                    }
+                                    Action {
                                         text: "Translation languages…"
                                         onTriggered: settingsDialog.open()
                                     }
@@ -1797,7 +2151,7 @@ ApplicationWindow {
                                     }
                                     Action {
                                         text: "Delete project…"
-                                        onTriggered: removeDialog.open()
+                                        onTriggered: confirmRemoveProject(snapshot.project.id, snapshot.project.title)
                                     }
                                 }
                             }
@@ -2142,58 +2496,244 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Interactive Waveform Timeline with Playhead
+                            // Interactive Waveform Timeline with Draggable Subtitle Cue Blocks
                             Rectangle {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 60
+                                Layout.preferredHeight: 108
                                 radius: 10
                                 color: window.bgCard
                                 border.color: window.borderSubtle
                                 border.width: 1
                                 clip: true
 
-                                Canvas {
-                                    id: wave
+                                ColumnLayout {
                                     anchors.fill: parent
                                     anchors.margins: 6
-                                    property var peaks: appState.waveform
-                                    onPeaksChanged: requestPaint()
-                                    onWidthChanged: requestPaint()
-                                    onPaint: {
-                                        var ctx = getContext("2d")
-                                        ctx.clearRect(0, 0, width, height)
-                                        var ratio = player.duration > 0 ? Math.max(0, Math.min(1, player.position / player.duration)) : 0
-                                        var playheadX = ratio * width
-                                        if (peaks && peaks.length > 0) {
-                                            for (var x = 0; x < width; x += 3) {
-                                                var peak = peaks[Math.floor(x / width * peaks.length)]
-                                                var h = Math.max(3, peak * (height - 4))
-                                                ctx.fillStyle = x <= playheadX ? "#2D7A56" : "#BBD6C5"
-                                                ctx.fillRect(x, (height - h) / 2, 2, h)
-                                            }
-                                        } else {
-                                            ctx.fillStyle = "#D6E4DA"
-                                            ctx.fillRect(0, height / 2 - 1, width, 2)
+                                    spacing: 4
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 4
+                                        Layout.rightMargin: 4
+                                        spacing: 8
+                                        Text {
+                                            text: wave.isWindowMode
+                                                ? ("Timeline · " + stamp(wave.viewStartMs) + " – " + stamp(wave.viewEndMs))
+                                                : "Timeline · Full"
+                                            font.family: "Menlo"
+                                            font.pixelSize: 10
+                                            font.weight: Font.Medium
+                                            color: window.inkSecondary
                                         }
-                                        // Crisp playhead cursor
-                                        ctx.fillStyle = "#18261F"
-                                        ctx.fillRect(Math.max(0, Math.min(width - 2, playheadX - 1)), 0, 2, height)
+                                        Text {
+                                            text: "Drag selected cue edges to retime · Space Play · ←/→ ±2s"
+                                            font.pixelSize: 10
+                                            color: window.inkMuted
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                        Button {
+                                            id: waveZoomBtn
+                                            implicitHeight: 20
+                                            leftPadding: 8
+                                            rightPadding: 8
+                                            onClicked: {
+                                                waveZoomed = !waveZoomed
+                                                wave.requestPaint()
+                                            }
+                                            contentItem: Text {
+                                                text: waveZoomed ? "Zoom: 30s" : "Zoom: Full"
+                                                font.family: window.uiFont
+                                                font.pixelSize: 10
+                                                font.weight: Font.DemiBold
+                                                color: window.accentInk
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                            }
+                                            background: Rectangle {
+                                                radius: 10
+                                                color: window.accentSoft
+                                                border.color: "#B6DEC6"
+                                                border.width: 1
+                                            }
+                                        }
                                     }
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: function(mouse) { seekTo(mouse.x / width * player.duration) }
-                                        onPositionChanged: function(mouse) {
-                                            if (pressed) {
-                                                pendingSeekMs = Math.max(0, Math.min(1, mouse.x / width)) * player.duration
-                                                if (!scrubTimer.running) scrubTimer.start()
+
+                                    Canvas {
+                                        id: wave
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        property var peaks: appState.waveform
+                                        property string dragMode: "" // "" | "seek" | "start" | "end"
+                                        property real frozenCenterMs: 0
+                                        property real totalMs: Math.max(1, player.duration > 0 ? player.duration : (snapshot ? snapshot.project.duration_ms : 1))
+                                        property bool isWindowMode: waveZoomed && totalMs > 40000
+                                        property real windowSpanMs: isWindowMode ? 30000 : totalMs
+                                        property real centerMs: dragMode === "start" || dragMode === "end"
+                                            ? frozenCenterMs
+                                            : player.position
+                                        property real viewStartMs: isWindowMode
+                                            ? Math.max(0, Math.min(totalMs - windowSpanMs, centerMs - windowSpanMs / 2))
+                                            : 0
+                                        property real viewEndMs: viewStartMs + windowSpanMs
+
+                                        function msToX(ms) {
+                                            return ((ms - viewStartMs) / Math.max(1, windowSpanMs)) * width
+                                        }
+                                        function xToMs(px) {
+                                            return Math.max(0, Math.min(totalMs, viewStartMs + (px / Math.max(1, width)) * windowSpanMs))
+                                        }
+
+                                        onPeaksChanged: requestPaint()
+                                        onWidthChanged: requestPaint()
+                                        onViewStartMsChanged: requestPaint()
+                                        onPaint: {
+                                            var ctx = getContext("2d")
+                                            ctx.clearRect(0, 0, width, height)
+                                            var playheadX = msToX(player.position)
+
+                                            // 1. Waveform peaks in visible window
+                                            if (peaks && peaks.length > 0) {
+                                                for (var x = 0; x < width; x += 3) {
+                                                    var tMs = xToMs(x)
+                                                    var pIdx = Math.min(peaks.length - 1, Math.max(0, Math.floor(tMs / totalMs * peaks.length)))
+                                                    var peak = peaks[pIdx]
+                                                    var h = Math.max(3, peak * (height - 22))
+                                                    ctx.fillStyle = x <= playheadX ? "#5EA482" : "#CBE0D3"
+                                                    ctx.fillRect(x, (height - 16 - h) / 2, 2, h)
+                                                }
+                                            } else {
+                                                ctx.fillStyle = "#D6E4DA"
+                                                ctx.fillRect(0, (height - 16) / 2, width, 2)
+                                            }
+
+                                            // 2. Subtitle cue blocks along bottom track
+                                            var blockTop = height - 24
+                                            var blockH = 22
+                                            ctx.font = "10px " + window.uiFont
+                                            for (var i = 0; i < cues.length; i++) {
+                                                var c = cues[i]
+                                                var cStart = (i === selected && dirty) ? Number(startEdit.text) : c.start_ms
+                                                var cEnd = (i === selected && dirty) ? Number(endEdit.text) : c.end_ms
+                                                if (cEnd < viewStartMs || cStart > viewEndMs) continue
+                                                var bx1 = Math.max(0, msToX(cStart))
+                                                var bx2 = Math.min(width, msToX(cEnd))
+                                                var bw = Math.max(3, bx2 - bx1)
+                                                var isSel = (i === selected)
+                                                var isLow = isLowConfidence(c)
+
+                                                ctx.fillStyle = isSel
+                                                    ? (isLow ? "rgba(234, 88, 12, 0.34)" : "rgba(45, 122, 86, 0.32)")
+                                                    : (isLow ? "rgba(245, 158, 11, 0.22)" : "rgba(45, 122, 86, 0.14)")
+                                                ctx.fillRect(bx1, blockTop, bw, blockH)
+
+                                                ctx.strokeStyle = isSel
+                                                    ? (isLow ? "#C2410C" : "#1B5439")
+                                                    : (isLow ? "#F59E0B" : "#74B093")
+                                                ctx.lineWidth = isSel ? 1.5 : 1
+                                                ctx.strokeRect(bx1 + 0.5, blockTop + 0.5, Math.max(2, bw - 1), blockH - 1)
+
+                                                if (isSel && bw >= 10) {
+                                                    // Crisp left & right drag handles
+                                                    ctx.fillStyle = isLow ? "#C2410C" : "#1B5439"
+                                                    ctx.fillRect(bx1, blockTop, 4, blockH)
+                                                    ctx.fillRect(bx1 + bw - 4, blockTop, 4, blockH)
+                                                }
+                                                if (bw > 44) {
+                                                    var label = (c.source_text || "").replace(/\n/g, " ")
+                                                    if (label.length > 26) label = label.slice(0, 25) + "…"
+                                                    ctx.save()
+                                                    ctx.beginPath()
+                                                    ctx.rect(bx1 + 6, blockTop, bw - 12, blockH)
+                                                    ctx.clip()
+                                                    ctx.fillStyle = isLow ? "#9A3412" : "#18261F"
+                                                    ctx.fillText(label, bx1 + 7, blockTop + 14)
+                                                    ctx.restore()
+                                                }
+                                            }
+
+                                            // 3. Crisp playhead cursor
+                                            if (playheadX >= 0 && playheadX <= width) {
+                                                ctx.fillStyle = "#18261F"
+                                                ctx.fillRect(Math.max(0, Math.min(width - 2, playheadX - 1)), 0, 2, height)
                                             }
                                         }
-                                        onReleased: {
-                                            if (pendingSeekMs >= 0) {
-                                                scrubTimer.stop()
-                                                seekTo(pendingSeekMs)
-                                                pendingSeekMs = -1
+
+                                        MouseArea {
+                                            id: waveMouse
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            function hitHandle(mx, my) {
+                                                if (!currentCue || selected < 0 || my < wave.height - 28) return ""
+                                                var cStart = dirty ? Number(startEdit.text) : currentCue.start_ms
+                                                var cEnd = dirty ? Number(endEdit.text) : currentCue.end_ms
+                                                var x1 = wave.msToX(cStart)
+                                                var x2 = wave.msToX(cEnd)
+                                                if (Math.abs(mx - x1) <= 9) return "start"
+                                                if (Math.abs(mx - x2) <= 9) return "end"
+                                                return ""
+                                            }
+                                            cursorShape: (wave.dragMode === "start" || wave.dragMode === "end"
+                                                || hitHandle(mouseX, mouseY) !== "")
+                                                ? Qt.SizeHorCursor
+                                                : Qt.PointingHandCursor
+                                            onPressed: function(mouse) {
+                                                var edge = hitHandle(mouse.x, mouse.y)
+                                                if (edge !== "") {
+                                                    wave.frozenCenterMs = wave.viewStartMs + wave.windowSpanMs / 2
+                                                    wave.dragMode = edge
+                                                    return
+                                                }
+                                                // Click on a cue block selects it
+                                                if (mouse.y >= wave.height - 26) {
+                                                    var clickedMs = wave.xToMs(mouse.x)
+                                                    for (var i = 0; i < cues.length; i++) {
+                                                        if (clickedMs >= cues[i].start_ms && clickedMs <= cues[i].end_ms) {
+                                                            selectCue(i)
+                                                            return
+                                                        }
+                                                    }
+                                                }
+                                                wave.dragMode = "seek"
+                                                seekTo(wave.xToMs(mouse.x))
+                                            }
+                                            onPositionChanged: function(mouse) {
+                                                if (!pressed) return
+                                                var t = Math.round(wave.xToMs(mouse.x))
+                                                if (wave.dragMode === "start" && currentCue) {
+                                                    var maxStart = Math.max(0, Number(endEdit.text) - 100)
+                                                    var nextStart = Math.max(0, Math.min(maxStart, t))
+                                                    editorLoading = true
+                                                    startEdit.text = nextStart.toString()
+                                                    editorLoading = false
+                                                    dirty = true
+                                                    wave.requestPaint()
+                                                } else if (wave.dragMode === "end" && currentCue) {
+                                                    var minEnd = Number(startEdit.text) + 100
+                                                    var nextEnd = Math.max(minEnd, Math.min(Math.round(wave.totalMs), t))
+                                                    editorLoading = true
+                                                    endEdit.text = nextEnd.toString()
+                                                    editorLoading = false
+                                                    dirty = true
+                                                    wave.requestPaint()
+                                                } else if (wave.dragMode === "seek") {
+                                                    pendingSeekMs = t
+                                                    if (!scrubTimer.running) scrubTimer.start()
+                                                }
+                                            }
+                                            onReleased: {
+                                                if (wave.dragMode === "start" || wave.dragMode === "end") {
+                                                    wave.dragMode = ""
+                                                    saveCue()
+                                                    wave.requestPaint()
+                                                    return
+                                                }
+                                                wave.dragMode = ""
+                                                if (pendingSeekMs >= 0) {
+                                                    scrubTimer.stop()
+                                                    seekTo(pendingSeekMs)
+                                                    pendingSeekMs = -1
+                                                }
                                             }
                                         }
                                     }
@@ -2344,12 +2884,40 @@ ApplicationWindow {
                                         }
                                     }
 
-                                    StyledField {
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        implicitHeight: 30
-                                        placeholderText: "Filter text or speaker…"
-                                        text: cueSearch
-                                        onTextEdited: cueSearch = text
+                                        spacing: 6
+                                        StyledField {
+                                            Layout.fillWidth: true
+                                            implicitHeight: 30
+                                            placeholderText: "Filter text or speaker…"
+                                            text: cueSearch
+                                            onTextEdited: cueSearch = text
+                                        }
+                                        SecondaryButton {
+                                            text: "+ Cue"
+                                            implicitHeight: 30
+                                            leftPadding: 9
+                                            rightPadding: 9
+                                            enabled: !!snapshot && !appState.busy
+                                            onClicked: insertCueAtPlayhead()
+                                        }
+                                        SecondaryButton {
+                                            text: "Find"
+                                            implicitHeight: 30
+                                            leftPadding: 9
+                                            rightPadding: 9
+                                            enabled: cues.length > 0 && !appState.busy
+                                            onClicked: findReplaceDialog.open()
+                                        }
+                                        SecondaryButton {
+                                            text: "Shift"
+                                            implicitHeight: 30
+                                            leftPadding: 9
+                                            rightPadding: 9
+                                            enabled: cues.length > 0 && !appState.busy
+                                            onClicked: shiftDialog.open()
+                                        }
                                     }
 
                                     ListView {
@@ -2497,8 +3065,15 @@ ApplicationWindow {
 
                                                     Text {
                                                         Layout.fillWidth: true
-                                                        text: track === "source" ? cueObj.source_text : translated(cueObj.id)
-                                                        textFormat: Text.PlainText
+                                                        property bool useRichHighlight: track === "source"
+                                                            && cueObj.low_confidence_words
+                                                            && cueObj.low_confidence_words.length > 0
+                                                        text: useRichHighlight
+                                                            ? highlightedSourceHtml(cueObj)
+                                                            : (track === "source" ? cueObj.source_text : translated(cueObj.id))
+                                                        textFormat: useRichHighlight ? Text.StyledText : Text.PlainText
+                                                        horizontalAlignment: isRtlLanguage(track === "source" ? (snapshot ? snapshot.project.source_language : "") : track)
+                                                            ? Text.AlignRight : Text.AlignLeft
                                                         font.family: window.uiFont
                                                         font.pixelSize: 13
                                                         color: window.inkPrimary
@@ -2557,17 +3132,18 @@ ApplicationWindow {
 
                             // Bottom: Cue Inspector & Editor Card
                             Rectangle {
-                                SplitView.preferredHeight: 310
-                                SplitView.minimumHeight: 240
+                                SplitView.preferredHeight: 330
+                                SplitView.minimumHeight: 260
                                 radius: 12
                                 color: window.bgCard
                                 border.color: window.borderSubtle
                                 border.width: 1
+                                clip: true
 
                                 ColumnLayout {
                                     anchors.fill: parent
-                                    anchors.margins: 14
-                                    spacing: 10
+                                    anchors.margins: 12
+                                    spacing: 8
                                     enabled: !!currentCue && !appState.busy
 
                                     RowLayout {
@@ -2599,19 +3175,55 @@ ApplicationWindow {
                                         }
                                         Item { Layout.fillWidth: true }
                                         SecondaryButton {
+                                            text: "Reprocess"
+                                            implicitHeight: 28
+                                            leftPadding: 10
+                                            rightPadding: 10
+                                            onClicked: process([Number(startEdit.text), Number(endEdit.text)])
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+                                        SecondaryButton {
+                                            text: "Split"
+                                            implicitHeight: 28
+                                            leftPadding: 10
+                                            rightPadding: 10
+                                            enabled: !!currentCue && (currentCue.end_ms - currentCue.start_ms >= 200)
+                                            onClicked: splitCurrentCue()
+                                        }
+                                        SecondaryButton {
+                                            text: "Merge ↓"
+                                            implicitHeight: 28
+                                            leftPadding: 10
+                                            rightPadding: 10
+                                            enabled: !!currentCue && selected >= 0 && selected + 1 < cues.length
+                                            onClicked: mergeCurrentCue()
+                                        }
+                                        SecondaryButton {
+                                            text: "Delete"
+                                            implicitHeight: 28
+                                            leftPadding: 10
+                                            rightPadding: 10
+                                            enabled: !!currentCue
+                                            onClicked: deleteCurrentCue()
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        SecondaryButton {
                                             text: "Undo"
                                             implicitHeight: 28
+                                            leftPadding: 10
+                                            rightPadding: 10
                                             onClicked: send({action: "undo", project: snapshot.project.id})
                                         }
                                         SecondaryButton {
                                             text: "Redo"
                                             implicitHeight: 28
+                                            leftPadding: 10
+                                            rightPadding: 10
                                             onClicked: send({action: "redo", project: snapshot.project.id})
-                                        }
-                                        SecondaryButton {
-                                            text: "Reprocess"
-                                            implicitHeight: 28
-                                            onClicked: process([Number(startEdit.text), Number(endEdit.text)])
                                         }
                                     }
 
@@ -2671,6 +3283,49 @@ ApplicationWindow {
                                         }
                                     }
 
+                                    // Exact Low-Confidence Word Chips (click to select word in editor)
+                                    Flow {
+                                        visible: !!currentCue && currentCue.low_confidence_words && currentCue.low_confidence_words.length > 0
+                                        Layout.fillWidth: true
+                                        spacing: 5
+                                        Text {
+                                            text: "Uncertain words:"
+                                            font.pixelSize: 11
+                                            font.weight: Font.DemiBold
+                                            color: window.lowConfBadgeInk
+                                            height: 22
+                                            verticalAlignment: Text.AlignVCenter
+                                        }
+                                        Repeater {
+                                            model: currentCue && currentCue.low_confidence_words ? currentCue.low_confidence_words : []
+                                            Rectangle {
+                                                required property string modelData
+                                                height: 22
+                                                width: uwLbl.implicitWidth + 14
+                                                radius: 11
+                                                color: uwMouse.containsMouse ? window.lowConfSelected : window.lowConfBadgeBg
+                                                border.color: window.lowConfBorder
+                                                border.width: 1
+                                                Text {
+                                                    id: uwLbl
+                                                    anchors.centerIn: parent
+                                                    text: modelData
+                                                    font.pixelSize: 11
+                                                    font.weight: Font.DemiBold
+                                                    font.underline: true
+                                                    color: window.lowConfBadgeInk
+                                                }
+                                                MouseArea {
+                                                    id: uwMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: selectWordInSource(modelData)
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // Original Speech TextArea (properly framed!)
                                     Rectangle {
                                         Layout.fillWidth: true
@@ -2689,6 +3344,8 @@ ApplicationWindow {
                                                 color: window.inkPrimary
                                                 font.family: window.uiFont
                                                 font.pixelSize: 13
+                                                horizontalAlignment: isRtlLanguage(snapshot ? snapshot.project.source_language : "")
+                                                    ? TextEdit.AlignRight : TextEdit.AlignLeft
                                                 wrapMode: TextEdit.Wrap
                                                 textFormat: TextEdit.PlainText
                                                 background: null
@@ -2716,6 +3373,8 @@ ApplicationWindow {
                                                 color: window.inkPrimary
                                                 font.family: window.uiFont
                                                 font.pixelSize: 13
+                                                horizontalAlignment: isRtlLanguage(track)
+                                                    ? TextEdit.AlignRight : TextEdit.AlignLeft
                                                 wrapMode: TextEdit.Wrap
                                                 textFormat: TextEdit.PlainText
                                                 background: null
@@ -3043,38 +3702,117 @@ ApplicationWindow {
     ModalDialog {
         id: modelsDialog
         title: "Local Models"
-        width: 660
+        width: 680
         ColumnLayout {
             width: parent.width
             spacing: 12
 
-            // Installed Models Summary
-            Text { text: "Installed on this Mac"; font.weight: Font.DemiBold; color: window.inkPrimary }
-            Flow {
+            // Installed Models Summary with Disk Usage & Uninstall
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: "Installed on this Mac"
+                    font.weight: Font.DemiBold
+                    color: window.inkPrimary
+                }
+                Rectangle {
+                    visible: appState.models_total_bytes > 0
+                    implicitHeight: 22
+                    implicitWidth: diskTotLbl.implicitWidth + 14
+                    radius: 11
+                    color: window.bgSubtle
+                    border.color: window.borderSubtle
+                    border.width: 1
+                    Text {
+                        id: diskTotLbl
+                        anchors.centerIn: parent
+                        text: formatBytes(appState.models_total_bytes) + " used"
+                        font.family: "Menlo"
+                        font.pixelSize: 11
+                        font.weight: Font.Medium
+                        color: window.inkSecondary
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                GhostButton {
+                    text: "Quick Setup Wizard…"
+                    implicitHeight: 28
+                    onClicked: {
+                        modelsDialog.close()
+                        onboardingDialog.open()
+                    }
+                }
+            }
+
+            ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 6
                 Repeater {
                     model: appState.models
                     Rectangle {
                         required property var modelData
-                        height: 26
-                        width: instLbl.implicitWidth + 16
-                        radius: 13
-                        color: window.accentSoft
-                        border.color: "#B6DEC6"
-                        Text {
-                            id: instLbl
-                            anchors.centerIn: parent
-                            text: "✓  " + modelData.name
-                            font.pixelSize: 12
-                            font.weight: Font.Medium
-                            color: window.accentInk
+                        Layout.fillWidth: true
+                        implicitHeight: 38
+                        radius: 9
+                        color: window.bgCanvas
+                        border.color: window.borderSubtle
+                        border.width: 1
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 8
+                            spacing: 8
+                            Text {
+                                text: "✓"
+                                color: window.accent
+                                font.bold: true
+                            }
+                            Text {
+                                text: modelData.name
+                                font.weight: Font.Medium
+                                color: window.inkPrimary
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Rectangle {
+                                implicitHeight: 20
+                                implicitWidth: famLbl.implicitWidth + 12
+                                radius: 10
+                                color: window.accentSoft
+                                Text {
+                                    id: famLbl
+                                    anchors.centerIn: parent
+                                    text: modelData.family
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                    color: window.accentInk
+                                }
+                            }
+                            Text {
+                                text: formatBytes(modelData.disk_bytes || 0)
+                                font.family: "Menlo"
+                                font.pixelSize: 11
+                                color: window.inkSecondary
+                            }
+                            GhostButton {
+                                text: "Uninstall"
+                                implicitHeight: 26
+                                leftPadding: 8
+                                rightPadding: 8
+                                enabled: !appState.busy
+                                onClicked: {
+                                    pendingRemoveModelId = modelData.id
+                                    pendingRemoveModelName = modelData.name
+                                    removeModelDialog.open()
+                                }
+                            }
                         }
                     }
                 }
                 Text {
                     visible: !appState.models || appState.models.length === 0
-                    text: "No models installed yet. Choose a model below to inspect & download."
+                    text: "No models installed yet. Use Quick Setup Wizard or choose a model below to download."
                     color: window.inkMuted
                     font.pixelSize: 12
                 }
@@ -3544,13 +4282,22 @@ ApplicationWindow {
 
     ModalDialog {
         id: removeDialog
-        title: "Delete Project"
-        width: 420
+        title: "Remove from Library"
+        width: 440
         ColumnLayout {
             width: parent.width
             spacing: 12
             Text {
-                text: "Your original video file is never deleted."
+                text: pendingRemoveProjectTitle
+                    ? ("Remove \"" + pendingRemoveProjectTitle + "\" from your library?")
+                    : "Remove this project from your library?"
+                font.weight: Font.DemiBold
+                color: window.inkPrimary
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Text {
+                text: "Your original video file on disk is never deleted."
                 color: window.inkSecondary
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -3562,12 +4309,30 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
                 SecondaryButton { text: "Cancel"; onClicked: removeDialog.close() }
                 DangerButton {
-                    text: "Delete Project"
+                    text: "Remove Project"
                     onClicked: {
-                        send({action: "remove", project: snapshot.project.id, cache: removeCache.checked, exports: removeExports.checked})
+                        var targetId = pendingRemoveProjectId || (snapshot ? snapshot.project.id : "")
+                        if (!targetId) {
+                            removeDialog.close()
+                            return
+                        }
+                        var deletingCurrent = !!snapshot && snapshot.project.id === targetId
+                        if (deletingCurrent && dirty) {
+                            dirty = false
+                            autosave.stop()
+                        }
+                        send({
+                            action: "remove",
+                            project: targetId,
+                            is_current: deletingCurrent,
+                            cache: removeCache.checked,
+                            exports: removeExports.checked
+                        })
                         removeDialog.close()
-                        settingsDialog.close()
-                        activePage = "library"
+                        if (deletingCurrent) {
+                            settingsDialog.close()
+                            activePage = "library"
+                        }
                     }
                 }
             }
@@ -3661,6 +4426,13 @@ ApplicationWindow {
                 text: "Include original alongside translation (bilingual ASS)"
                 enabled: exportLanguage !== "source"
             }
+            StyledCheckBox {
+                id: rtlFixCheck
+                text: "Fix RTL punctuation for Hebrew / Arabic (Unicode BiDi marks)"
+                checked: isRtlLanguage(exportLanguage === "source"
+                    ? (snapshot ? snapshot.project.source_language : "")
+                    : exportLanguage)
+            }
             Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: sugCol.implicitHeight + 16
@@ -3713,6 +4485,414 @@ ApplicationWindow {
                             exportDialog.selectedFile = suggested
                         }
                         exportDialog.open()
+                    }
+                }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: removeModelDialog
+        title: "Uninstall Model?"
+        width: 420
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Text {
+                text: "Remove \"" + pendingRemoveModelName + "\" from disk? You can re-download it anytime from Models."
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                color: window.inkSecondary
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                SecondaryButton { text: "Cancel"; onClicked: removeModelDialog.close() }
+                DangerButton {
+                    text: "Uninstall"
+                    onClicked: {
+                        send({action: "remove_model", model_id: pendingRemoveModelId})
+                        removeModelDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: findReplaceDialog
+        title: "Find & Replace"
+        width: 480
+        onOpened: {
+            findInput.forceActiveFocus()
+            findInput.selectAll()
+        }
+        property int previewMatches: {
+            var q = findInput.text
+            if (!q || !cues.length) return 0
+            var rx = new RegExp(escapeRegex(q), caseSensitiveCheck.checked ? "g" : "gi")
+            var total = 0
+            var useTrack = findTrackPicker.currentValue || "source"
+            var tr = useTrack === "source" ? null : (snapshot ? snapshot.tracks.find(function(t) { return t.language === useTrack }) : null)
+            for (var i = 0; i < cues.length; i++) {
+                var txt = useTrack === "source"
+                    ? (cues[i].source_text || "")
+                    : (tr ? (function() {
+                        var hit = tr.cues.find(function(tc) { return tc.cue_id === cues[i].id })
+                        return hit ? hit.text : ""
+                    })() : "")
+                var m = txt.match(rx)
+                if (m) total += m.length
+            }
+            return total
+        }
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            Text { text: "Search in track"; font.weight: Font.Medium; color: window.inkSecondary }
+            Dropdown {
+                id: findTrackPicker
+                Layout.fillWidth: true
+                model: subtitleTracks
+                textRole: "label"
+                valueRole: "code"
+                currentIndex: Math.max(0, subtitleTracks.findIndex(function(t) { return t.code === track }))
+            }
+            Text { text: "Find"; font.weight: Font.Medium; color: window.inkSecondary }
+            StyledField { id: findInput; Layout.fillWidth: true; placeholderText: "Word or phrase to find…" }
+            Text { text: "Replace with"; font.weight: Font.Medium; color: window.inkSecondary }
+            StyledField { id: replaceInput; Layout.fillWidth: true; placeholderText: "Replacement text…" }
+            RowLayout {
+                Layout.fillWidth: true
+                StyledCheckBox { id: caseSensitiveCheck; text: "Case sensitive" }
+                Item { Layout.fillWidth: true }
+                Text {
+                    visible: findInput.text.length > 0
+                    text: findReplaceDialog.previewMatches + " match(es)"
+                    font.family: "Menlo"
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    color: findReplaceDialog.previewMatches > 0 ? window.accentInk : window.inkMuted
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                Item { Layout.fillWidth: true }
+                SecondaryButton { text: "Close"; onClicked: findReplaceDialog.close() }
+                PrimaryButton {
+                    text: "Replace All"
+                    enabled: !!snapshot && findInput.text.length > 0 && findReplaceDialog.previewMatches > 0 && !appState.busy
+                    onClicked: {
+                        if (dirty) saveCue()
+                        send({
+                            action: "find_replace",
+                            project: snapshot.project.id,
+                            find: findInput.text,
+                            replace: replaceInput.text,
+                            language: findTrackPicker.currentValue || "source",
+                            case_sensitive: caseSensitiveCheck.checked
+                        })
+                        findReplaceDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: shiftDialog
+        title: "Shift Subtitle Timings"
+        width: 460
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Text {
+                text: "Shift timestamps forward (+) or backward (−) in milliseconds. Undo restores original timing."
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                color: window.inkSecondary
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Text { text: "Offset (ms)"; font.weight: Font.Medium; color: window.inkSecondary }
+                StyledSpinBox {
+                    id: shiftSpin
+                    from: -600000
+                    to: 600000
+                    stepSize: 100
+                    value: 0
+                    Layout.fillWidth: true
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                Repeater {
+                    model: [-1000, -250, 250, 1000]
+                    SecondaryButton {
+                        required property int modelData
+                        text: (modelData > 0 ? "+" : "") + (Math.abs(modelData) >= 1000 ? (modelData / 1000) + "s" : modelData + "ms")
+                        implicitHeight: 28
+                        Layout.fillWidth: true
+                        onClicked: shiftSpin.value = shiftSpin.value + modelData
+                    }
+                }
+            }
+            StyledCheckBox {
+                id: shiftFromSelected
+                text: currentCue
+                    ? ("Only shift from selected cue onward (" + stamp(currentCue.start_ms) + " → end)")
+                    : "Only shift from selected cue onward"
+                enabled: !!currentCue
+                checked: false
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                SecondaryButton { text: "Cancel"; onClicked: shiftDialog.close() }
+                PrimaryButton {
+                    text: "Apply Shift"
+                    enabled: !!snapshot && shiftSpin.value !== 0 && !appState.busy
+                    onClicked: {
+                        if (dirty) saveCue()
+                        send({
+                            action: "shift_cues",
+                            project: snapshot.project.id,
+                            delta_ms: shiftSpin.value,
+                            from_ms: (shiftFromSelected.checked && currentCue) ? currentCue.start_ms : null
+                        })
+                        shiftDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: importSubsDialog
+        title: "Import Subtitles"
+        width: 540
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Text {
+                text: "Import an existing .srt / .ass subtitle file or extract an embedded subtitle track from this video."
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                color: window.inkSecondary
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Text { text: "Import destination"; font.weight: Font.Medium; color: window.inkSecondary }
+                    Dropdown {
+                        id: importDestPicker
+                        Layout.fillWidth: true
+                        model: [
+                            {code: "source", label: "Replace Original Subtitles"},
+                            {code: "translation", label: "Import as Translation Track"}
+                        ]
+                        textRole: "label"
+                        valueRole: "code"
+                        currentIndex: importSubTarget === "source" ? 0 : 1
+                        onActivated: importSubTarget = currentValue
+                    }
+                }
+                ColumnLayout {
+                    visible: importSubTarget === "translation"
+                    Layout.preferredWidth: 185
+                    spacing: 4
+                    Text { text: "Track language"; font.weight: Font.Medium; color: window.inkSecondary }
+                    Dropdown {
+                        Layout.fillWidth: true
+                        model: window.availableTranslationLanguages()
+                        textRole: "label"
+                        valueRole: "code"
+                        currentIndex: Math.max(0, model.findIndex(function(l) { return l.code === importSubLang }))
+                        onActivated: importSubLang = currentValue
+                    }
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; height: 1; color: window.borderSubtle }
+
+            Text { text: "Embedded subtitle tracks in this video"; font.weight: Font.DemiBold; color: window.inkPrimary }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                Repeater {
+                    model: appState.subtitle_streams || []
+                    Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: 38
+                        radius: 8
+                        color: window.bgCanvas
+                        border.color: window.borderSubtle
+                        border.width: 1
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: 8
+                            Text {
+                                text: "#" + modelData.index + " · " + languageName(modelData.language)
+                                    + (modelData.title ? " — " + modelData.title : "")
+                                    + " (" + modelData.codec + ")"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                color: modelData.text_based ? window.inkPrimary : window.inkMuted
+                                font.pixelSize: 12
+                            }
+                            PrimaryButton {
+                                text: modelData.text_based ? "Extract & Import" : "Bitmap (unsupported)"
+                                implicitHeight: 28
+                                enabled: modelData.text_based && !appState.busy
+                                onClicked: {
+                                    send({
+                                        action: "import_subtitles_stream",
+                                        project: snapshot.project.id,
+                                        stream: modelData.index,
+                                        language: importSubTarget === "source" ? "source" : importSubLang
+                                    })
+                                    importSubsDialog.close()
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    visible: !appState.subtitle_streams || appState.subtitle_streams.length === 0
+                    text: "No embedded text subtitle tracks detected in this video."
+                    font.pixelSize: 12
+                    color: window.inkMuted
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; height: 1; color: window.borderSubtle }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                SecondaryButton {
+                    text: "Choose .srt or .ass File…"
+                    enabled: !appState.busy
+                    onClicked: {
+                        importSubsDialog.close()
+                        subtitlesFileDialog.open()
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                SecondaryButton { text: "Close"; onClicked: importSubsDialog.close() }
+            }
+        }
+    }
+
+    ModalDialog {
+        id: onboardingDialog
+        title: "Welcome to SubsGen — Quick Setup"
+        width: 580
+        property string selectedPack: "recommended"
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Text {
+                text: "SubsGen runs 100% locally on your Mac. Choose a starter model pack to download once for offline use:"
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                color: window.inkSecondary
+            }
+            Repeater {
+                model: [
+                    {
+                        id: "recommended",
+                        title: "All 99 Languages + Translation (Recommended)",
+                        desc: "Whisper Turbo Q5 (CoreML NPU + Metal GPU) + M2M100 418M offline translator · ~1.2 GB",
+                        presets: ["turbo-q5", "m2m100"],
+                        asr: "whisper-turbo-q5"
+                    },
+                    {
+                        id: "fast-eu",
+                        title: "Fastest European / English + Translation",
+                        desc: "NVIDIA Parakeet TDT v3 (Metal GPU · 25 EU langs) + M2M100 418M translator · ~1.1 GB",
+                        presets: ["parakeet-tdt", "m2m100"],
+                        asr: "parakeet-tdt-0-6b-v3"
+                    },
+                    {
+                        id: "lightweight",
+                        title: "Lightweight Transcription Only",
+                        desc: "Whisper Small Q5 (CoreML NPU + Metal GPU · 99 langs, fast download) · ~350 MB",
+                        presets: ["small-q5"],
+                        asr: "whisper-small-q5"
+                    }
+                ]
+                Rectangle {
+                    required property var modelData
+                    property bool isPicked: onboardingDialog.selectedPack === modelData.id
+                    Layout.fillWidth: true
+                    implicitHeight: packCol.implicitHeight + 20
+                    radius: 10
+                    color: isPicked ? window.accentSoft : window.bgCanvas
+                    border.color: isPicked ? window.accent : window.borderSubtle
+                    border.width: isPicked ? 1.5 : 1
+                    ColumnLayout {
+                        id: packCol
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        spacing: 3
+                        Text {
+                            text: (parent.parent.isPicked ? "●  " : "○  ") + modelData.title
+                            font.weight: Font.DemiBold
+                            font.pixelSize: 13
+                            color: parent.parent.isPicked ? window.accentInk : window.inkPrimary
+                        }
+                        Text {
+                            text: modelData.desc
+                            font.pixelSize: 12
+                            color: window.inkSecondary
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: onboardingDialog.selectedPack = modelData.id
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                SecondaryButton {
+                    text: "Skip for now"
+                    onClicked: {
+                        send({action: "dismiss_onboarding"})
+                        onboardingDialog.close()
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                PrimaryButton {
+                    text: "Download & Set Up"
+                    enabled: !appState.busy
+                    onClicked: {
+                        var packs = {
+                            "recommended": {presets: ["turbo-q5", "m2m100"], asr: "whisper-turbo-q5"},
+                            "fast-eu": {presets: ["parakeet-tdt", "m2m100"], asr: "parakeet-tdt-0-6b-v3"},
+                            "lightweight": {presets: ["small-q5"], asr: "whisper-small-q5"}
+                        }
+                        var chosen = packs[onboardingDialog.selectedPack] || packs["recommended"]
+                        send({
+                            action: "install_preset_bundle",
+                            presets: chosen.presets,
+                            default_asr: chosen.asr
+                        })
+                        onboardingDialog.close()
                     }
                 }
             }

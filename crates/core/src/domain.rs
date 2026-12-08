@@ -61,6 +61,8 @@ pub struct Cue {
     pub source_text: String,
     pub source_language: Option<String>,
     pub confidence: Option<f32>,
+    #[serde(default)]
+    pub low_confidence_words: Vec<String>,
     pub warnings: Vec<String>,
     pub edited: bool,
     #[serde(default)]
@@ -77,6 +79,7 @@ impl Cue {
             source_text: text.into(),
             source_language: None,
             confidence: None,
+            low_confidence_words: vec![],
             warnings: vec![],
             edited: false,
             speaker_ids: vec![],
@@ -199,9 +202,19 @@ pub struct AudioStream {
     pub start_ms: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleStream {
+    pub index: u32,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+    pub text_based: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub duration_ms: i64,
     pub audio_streams: Vec<AudioStream>,
+    #[serde(default)]
+    pub subtitle_streams: Vec<SubtitleStream>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportStyle {
@@ -209,6 +222,8 @@ pub struct ExportStyle {
     pub font_size: u32,
     pub alignment: u8,
     pub bilingual: bool,
+    #[serde(default)]
+    pub rtl_fix: bool,
 }
 impl Default for ExportStyle {
     fn default() -> Self {
@@ -217,6 +232,7 @@ impl Default for ExportStyle {
             font_size: 42,
             alignment: 2,
             bilingual: false,
+            rtl_fix: false,
         }
     }
 }

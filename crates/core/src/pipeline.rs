@@ -1044,7 +1044,7 @@ async fn process_inner(
                         position + 118_000
                     };
                     let key = models::key(&(
-                        "asr-v8-packed-vad-align",
+                        "asr-v9-word-highlights",
                         &audio_key,
                         &models::key(&model)?,
                         &models::key(&vad.as_ref().map(|(m, _)| m))?,
